@@ -68,7 +68,7 @@ def upgrade() -> None:
         sa.Column('wa_id_hash', sa.String(length=64), nullable=True),
         sa.Column('session_id', sa.String(length=64), nullable=True),
         sa.Column('correlation_id', sa.String(length=64), nullable=True),
-        sa.Column('query_text', sa.Text(), nullable=False),
+        sa.Column('query_text', sa.String(length=255), nullable=False),
         sa.Column('store_name', sa.String(length=255), nullable=False),
         sa.Column('store_domain', sa.String(length=255), nullable=False),
         sa.Column('product_title', sa.Text(), nullable=True),
@@ -93,7 +93,7 @@ def upgrade() -> None:
         sa.Column('user_id', sa.Uuid(), sa.ForeignKey('users.id', ondelete='SET NULL'), nullable=True),
         sa.Column('wa_id_hash', sa.String(length=64), nullable=True),
         sa.Column('session_id', sa.String(length=64), nullable=True),
-        sa.Column('query_text', sa.Text(), nullable=False),
+        sa.Column('query_text', sa.String(length=255), nullable=False),
         sa.Column('external_results_count', sa.Integer(), nullable=False, server_default=sa.text('0')),
         sa.PrimaryKeyConstraint('id'),
     )

@@ -25,7 +25,8 @@ class ExternalReferral(BaseModel):
     wa_id_hash = Column(String(64), nullable=True, index=True)
     session_id = Column(String(64), nullable=True, index=True)
     correlation_id = Column(String(64), nullable=True, index=True)
-    query_text = Column(Text, nullable=False)
+    # VARCHAR(255): indexed column — MySQL cannot index TEXT without a prefix length
+    query_text = Column(String(255), nullable=False)
     store_name = Column(String(255), nullable=False)
     store_domain = Column(String(255), nullable=False, index=True)
     product_title = Column(Text, nullable=True)

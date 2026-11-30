@@ -17,7 +17,8 @@ class UnmetRequest(BaseModel):
     )
     wa_id_hash = Column(String(64), nullable=True, index=True)
     session_id = Column(String(64), nullable=True)
-    query_text = Column(Text, nullable=False, index=True)
+    # VARCHAR(255): indexed column — MySQL cannot index TEXT without a prefix length
+    query_text = Column(String(255), nullable=False, index=True)
     # How many external results were shown in response (0 if none).
     external_results_count = Column(Integer, nullable=False, default=0)
 
