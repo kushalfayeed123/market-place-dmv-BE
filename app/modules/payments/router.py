@@ -359,22 +359,35 @@ async def handle_webhook(
     Handle incoming webhooks from payment providers.
     Verifies signature and processes idempotently.
     """
+    body = await request.body()
+
+    from app.modules.payments.providers.registry import get_provider
+
+    # Verify the provider signature over the RAW request body before any state
+    # is read or written; forged webhooks are rejected with 401. (Providers in
+    # unconfigured stub mode accept unsigned payloads — dev/test only.)
+    provider_obj = get_provider(provider)
+    if provider_obj is not None and not provider_obj.verify_webhook_signature(
+        body, request.headers.get("x-paystack-signature")
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid webhook signature",
+        )
+
     # Use the parsed model directly
     payload = webhook_payload.model_dump()
-    
+
     # Extract event details from payload
     event_type = payload.get("event")
     event_id = payload.get("data", {}).get("id") or payload.get("data", {}).get("reference")
-    
+
     if not event_type or not event_id:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Missing required event fields",
         )
-    
-    # Get raw body if needed for signature verification
-    body = await request.body()
-    
+
     return await service.handle_webhook(provider, event_type, event_id, body)
 
 

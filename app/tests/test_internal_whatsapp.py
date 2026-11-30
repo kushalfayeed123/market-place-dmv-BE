@@ -1,0 +1,302 @@
+# backend/app/tests/test_internal_whatsapp.py
+"""M2: internal service endpoints — X-Service-Key guard, identity lookup,
+idempotent registration, session token, redirects, admin summary."""
+
+import hashlib
+import hmac
+import json
+
+import pytest
+from httpx import AsyncClient
+from sqlalchemy import select
+
+from app.core.config import settings
+from app.models.external_referral import ExternalReferral
+from app.models.user import User
+from app.models.whatsapp_identity import WhatsAppIdentity
+
+SVC = "test-internal-service-key"
+HEADERS = {"X-Service-Key": SVC}
+
+
+@pytest.fixture(autouse=True)
+def _service_key(monkeypatch):
+    monkeypatch.setattr(settings, "INTERNAL_SERVICE_KEY", SVC)
+    monkeypatch.setattr(settings, "PUBLIC_REDIRECT_BASE_URL", "https://api.test")
+    yield
+
+
+# ── Guard ──────────────────────────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_internal_rejects_missing_key(client: AsyncClient):
+    resp = await client.post("/api/v1/internal/whatsapp/identity/lookup", json={"wa_id": "234"})
+    assert resp.status_code in (401, 503)
+
+
+@pytest.mark.asyncio
+async def test_internal_rejects_wrong_key(client: AsyncClient):
+    resp = await client.post(
+        "/api/v1/internal/whatsapp/identity/lookup",
+        json={"wa_id": "234"},
+        headers={"X-Service-Key": "wrong"},
+    )
+    assert resp.status_code == 401
+
+
+# ── Identity lookup ────────────────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_lookup_unknown_wa_id(client: AsyncClient, db):
+    resp = await client.post(
+        "/api/v1/internal/whatsapp/identity/lookup",
+        json={"wa_id": "2348000000000"},
+        headers=HEADERS,
+    )
+    assert resp.status_code == 200
+    assert resp.json()["found"] is False
+
+
+@pytest.mark.asyncio
+async def test_register_then_lookup(client: AsyncClient, db):
+    reg = await client.post(
+        "/api/v1/internal/whatsapp/register",
+        json={
+            "wa_id": "2348000000001",
+            "email": "wa1@example.com",
+            "first_name": "Wa",
+            "last_name": "User",
+            "role": "buyer",
+        },
+        headers=HEADERS,
+    )
+    assert reg.status_code == 200
+    user_id = reg.json()["user_id"]
+    assert reg.json()["created"] is True
+
+    # Idempotent: second register returns created=False, same user
+    reg2 = await client.post(
+        "/api/v1/internal/whatsapp/register",
+        json={
+            "wa_id": "2348000000001",
+            "email": "wa1@example.com",
+            "first_name": "Wa",
+            "role": "buyer",
+        },
+        headers=HEADERS,
+    )
+    assert reg2.json()["created"] is False
+    assert reg2.json()["user_id"] == user_id
+
+    # Lookup now finds it
+    lk = await client.post(
+        "/api/v1/internal/whatsapp/identity/lookup",
+        json={"wa_id": "2348000000001"},
+        headers=HEADERS,
+    )
+    assert lk.json()["found"] is True
+    assert lk.json()["user_id"] == user_id
+    assert lk.json()["role"] == "buyer"
+
+    # wa_id stored normalised
+    row = (await db.execute(
+        select(WhatsAppIdentity).where(WhatsAppIdentity.wa_id == "2348000000001")
+    )).scalar_one_or_none()
+    assert row is not None
+    # passwordless: hash is the unusable sentinel
+    user = (await db.execute(select(User).where(User.id == row.user_id))).scalar_one_or_none()
+    assert user.password_hash.startswith("!wa_passwordless_")
+
+
+@pytest.mark.asyncio
+async def test_register_existing_email_conflict_no_enumeration(client: AsyncClient, db):
+    """D2: if the email already belongs to a web account, registration must
+    return a generic 409 and NOT reveal the account exists."""
+    from app.models.user import UserRole, UserStatus
+
+    from app.models.user import Gender
+
+    existing = User(
+        email="web@example.com",
+        password_hash="hash",
+        role=UserRole.BUYER,
+        status=UserStatus.ACTIVE.value,
+        gender=Gender.UNSET,
+    )
+    db.add(existing)
+    await db.commit()
+
+    resp = await client.post(
+        "/api/v1/internal/whatsapp/register",
+        json={
+            "wa_id": "2348000000002",
+            "email": "web@example.com",
+            "first_name": "X",
+            "role": "buyer",
+        },
+        headers=HEADERS,
+    )
+    assert resp.status_code == 409
+    # No wa identity should have been created for the new number
+    row = (await db.execute(
+        select(WhatsAppIdentity).where(WhatsAppIdentity.wa_id == "2348000000002")
+    )).scalar_one_or_none()
+    assert row is None
+
+
+# ── Session token ──────────────────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_session_token_for_verified_identity(client: AsyncClient, db):
+    await client.post(
+        "/api/v1/internal/whatsapp/register",
+        json={"wa_id": "2348000000003", "email": "tok@example.com", "first_name": "T", "role": "buyer"},
+        headers=HEADERS,
+    )
+    resp = await client.post(
+        "/api/v1/internal/whatsapp/session-token",
+        json={"wa_id": "2348000000003"},
+        headers=HEADERS,
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["expires_in"] == 900  # 15 minutes (D3)
+    assert body["access_token"]
+    assert body["role"] == "buyer"
+
+
+@pytest.mark.asyncio
+async def test_session_token_unknown_404(client: AsyncClient):
+    resp = await client.post(
+        "/api/v1/internal/whatsapp/session-token",
+        json={"wa_id": "2349999999999"},
+        headers=HEADERS,
+    )
+    assert resp.status_code == 404
+
+
+# ── External referral batch + public redirect ─────────────────────────────
+
+@pytest.mark.asyncio
+async def test_referral_batch_and_redirect(client: AsyncClient, db):
+    batch = {
+        "referrals": [
+            {
+                "query_text": "iphone 15",
+                "store_name": "Jumia",
+                "store_domain": "jumia.com.ng",
+                "product_title": "iPhone 15",
+                "target_url": "https://jumia.com.ng/iphone-15",
+                "search_provider": "serper",
+                "result_rank": 1,
+            }
+        ]
+    }
+    resp = await client.post(
+        "/api/v1/internal/external-referral/batch", json=batch, headers=HEADERS
+    )
+    assert resp.status_code == 200
+    created = resp.json()
+    assert len(created) == 1
+    code = created[0]["short_code"]
+    assert created[0]["tracked_url"].endswith(f"/r/{code}")
+
+    # Public redirect: no auth, no service key
+    r = await client.get(f"/r/{code}", follow_redirects=False)
+    assert r.status_code == 302
+    assert r.headers["location"] == "https://jumia.com.ng/iphone-15"
+
+    # Click counted
+    row = (await db.execute(
+        select(ExternalReferral).where(ExternalReferral.short_code == code)
+    )).scalar_one_or_none()
+    assert row.click_count == 1
+    assert row.first_clicked_at is not None
+
+    # Unknown code -> 404
+    r2 = await client.get("/r/doesnotexist", follow_redirects=False)
+    assert r2.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_referral_rejects_non_http_url(client: AsyncClient):
+    batch = {
+        "referrals": [
+            {
+                "query_text": "x",
+                "store_name": "Evil",
+                "store_domain": "evil.com",
+                "target_url": "javascript:alert(1)",
+                "search_provider": "serper",
+                "result_rank": 1,
+            }
+        ]
+    }
+    resp = await client.post(
+        "/api/v1/internal/external-referral/batch", json=batch, headers=HEADERS
+    )
+    assert resp.status_code == 422  # no open redirect
+
+
+@pytest.mark.asyncio
+async def test_redirect_cannot_be_influenced_by_query(client: AsyncClient, db):
+    """Security req 12: the destination is ONLY the stored target_url."""
+    batch = {
+        "referrals": [
+            {
+                "query_text": "x",
+                "store_name": "S",
+                "store_domain": "s.com",
+                "target_url": "https://s.com/original",
+                "search_provider": "serper",
+                "result_rank": 1,
+            }
+        ]
+    }
+    created = (await client.post(
+        "/api/v1/internal/external-referral/batch", json=batch, headers=HEADERS
+    )).json()
+    code = created[0]["short_code"]
+    r = await client.get(
+        f"/r/{code}?to=https://evil.example", follow_redirects=False
+    )
+    assert r.status_code == 302
+    assert r.headers["location"] == "https://s.com/original"
+
+
+# ── Unmet request ──────────────────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_unmet_request_recorded(client: AsyncClient, db):
+    from app.models.unmet_request import UnmetRequest
+
+    resp = await client.post(
+        "/api/v1/internal/unmet-request",
+        json={"query_text": "flux capacitor", "external_results_count": 3},
+        headers=HEADERS,
+    )
+    assert resp.status_code == 200
+    rows = (await db.execute(select(UnmetRequest))).scalars().all()
+    assert len(rows) == 1
+    assert rows[0].query_text == "flux capacitor"
+
+
+# ── Admin summary (platform_admin only) ────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_admin_summary_requires_admin(client: AsyncClient, db):
+    from app.core.security import create_access_token
+    from app.models.user import Gender, UserRole, UserStatus
+
+    buyer = User(
+        email="buyer2@example.com", password_hash="h",
+        role=UserRole.BUYER, status=UserStatus.ACTIVE.value, gender=Gender.UNSET,
+    )
+    db.add(buyer)
+    await db.commit()
+    token = create_access_token({"sub": str(buyer.id), "role": "buyer"})
+    resp = await client.get(
+        "/admin/external-referrals/summary",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert resp.status_code == 403

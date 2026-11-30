@@ -69,5 +69,40 @@ async def client(db: AsyncSession) -> AsyncGenerator[AsyncClient, None]:
     
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
         yield ac
-    
+
     app.dependency_overrides.clear()
+
+
+# ---------------------------------------------------------------------------
+# Paystack webhook signing helper
+#
+# The webhook endpoint verifies X-Paystack-Signature (hex HMAC-SHA512 of the
+# raw body with PAYSTACK_SECRET_KEY) whenever a real-looking key is
+# configured. Tests post signed payloads through this helper.
+# ---------------------------------------------------------------------------
+
+
+def _paystack_signature(body: bytes) -> str:
+    import hashlib
+    import hmac
+
+    from app.core.config import settings
+
+    return hmac.new(
+        settings.PAYSTACK_SECRET_KEY.encode("utf-8"), body, hashlib.sha512
+    ).hexdigest()
+
+
+async def post_paystack_webhook(client: AsyncClient, payload: dict, url: str = "/api/v1/payments/webhooks/paystack"):
+    """POST a webhook payload with a valid X-Paystack-Signature header."""
+    import json
+
+    body = json.dumps(payload).encode("utf-8")
+    return await client.post(
+        url,
+        content=body,
+        headers={
+            "Content-Type": "application/json",
+            "X-Paystack-Signature": _paystack_signature(body),
+        },
+    )

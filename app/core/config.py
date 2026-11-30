@@ -134,6 +134,21 @@ class Settings(BaseSettings):
     # frontend URL in development.
     PUBLIC_BASE_URL: str = Field("", env="PUBLIC_BASE_URL")
 
+    # Public base URL of THIS API — used to build tracked referral redirect
+    # links ({PUBLIC_REDIRECT_BASE_URL}/r/{short_code}).
+    PUBLIC_REDIRECT_BASE_URL: str = Field("", env="PUBLIC_REDIRECT_BASE_URL")
+
+    # Shared secret guarding every /api/v1/internal/* service endpoint.
+    # Compared in constant time against the X-Service-Key header. Never sent
+    # to browsers; the agent gateway holds it to call internal endpoints.
+    INTERNAL_SERVICE_KEY: str = Field("", env="INTERNAL_SERVICE_KEY")
+
+    # WhatsApp channel enabled flag — when true, the notification worker also
+    # dispatches the WHATSAPP channel (via the gateway's send endpoint).
+    WHATSAPP_ENABLED: bool = Field(False, env="WHATSAPP_ENABLED")
+    # Gateway base URL the notification worker uses to send WhatsApp messages.
+    AGENT_GATEWAY_URL: str = Field("", env="AGENT_GATEWAY_URL")
+
     @property
     def is_development(self) -> bool:
         return self.ENVIRONMENT == "development"

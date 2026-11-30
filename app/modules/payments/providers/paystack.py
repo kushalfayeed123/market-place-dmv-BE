@@ -9,6 +9,8 @@ end-to-end flow is still exercisable without hitting the network.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import uuid
 
 import httpx
@@ -136,6 +138,28 @@ class PaystackProvider(PaymentProvider):
             # On any network / API error, surface it — do not mask provider
             # failures with a stub that hides the real buyer email.
             raise RuntimeError(f"Paystack initialize request failed: {exc}") from exc
+
+    def verify_webhook_signature(
+        self, raw_body: bytes, signature_header: str | None
+    ) -> bool:
+        """Verify the ``X-Paystack-Signature`` header.
+
+        Paystack signs webhooks as the hex HMAC-SHA512 of the raw request body
+        keyed with the secret key. When the provider runs unconfigured (dev /
+        stub mode, placeholder key) there is no secret to verify against, so
+        the webhook is accepted as-is — the same trust model the stub flow
+        already uses. With a real key configured, a missing or mismatched
+        signature is rejected.
+        """
+        if not self._configured:
+            return True
+        if not signature_header:
+            return False
+        secret = settings.PAYSTACK_SECRET_KEY
+        digest = hmac.new(
+            secret.encode("utf-8"), raw_body, hashlib.sha512
+        ).hexdigest()
+        return hmac.compare_digest(digest, signature_header.strip())
 
     async def verify_transaction(self, provider_reference: str) -> bool:
         """Verify a Paystack transaction by reference."""

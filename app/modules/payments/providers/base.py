@@ -218,3 +218,16 @@ class PaymentProvider(abc.ABC):
     ) -> str | None:
         """Transfer funds to a merchant subaccount/bank. Optional."""
         return None
+
+    def verify_webhook_signature(
+        self, raw_body: bytes, signature_header: str | None
+    ) -> bool:
+        """Verify a provider webhook signature over the raw request body.
+
+        Default implementation accepts everything — providers without a real
+        signing scheme (or running in unconfigured stub mode) keep that
+        behaviour. Providers with a real signature scheme MUST override this
+        and return ``False`` for missing/invalid signatures so forged webhooks
+        are rejected before any state changes.
+        """
+        return True

@@ -161,10 +161,7 @@ async def test_checkout_creates_order(
     ref = pay.json()["provider_reference"]
 
     # 3. Simulate webhook
-    wh = await client.post(
-        "/api/v1/payments/webhooks/paystack",
-        json={"event": "charge.success", "data": {"id": "evt_mc", "reference": ref}},
-    )
+    wh = await post_paystack_webhook(client, {"event": "charge.success", "data": {"id": "evt_mc", "reference": ref}})
     assert wh.status_code == 200, wh.text
 
     # 4. Verify order is 'paid'
@@ -273,10 +270,7 @@ async def test_checkout_multi_merchant_two_merchants(
     ref = pay.json()["provider_reference"]
 
     # 3. Simulate webhook
-    wh = await client.post(
-        "/api/v1/payments/webhooks/paystack",
-        json={"event": "charge.success", "data": {"id": "evt_mc", "reference": ref}},
-    )
+    wh = await post_paystack_webhook(client, {"event": "charge.success", "data": {"id": "evt_mc", "reference": ref}})
     assert wh.status_code == 200, wh.text
 
     # 4. Verify order is 'paid'
@@ -523,10 +517,7 @@ async def test_webhook_updates_payment_and_order_status(
         "event": "charge.success",
         "data": {"id": "evt_test_123", "reference": ref},
     }
-    webhook_resp = await client.post(
-        "/api/v1/payments/webhooks/paystack",
-        json=webhook_payload,
-    )
+    webhook_resp = await post_paystack_webhook(client, webhook_payload)
     assert webhook_resp.status_code == 200
 
     # 4. Get payment by order -- should now be 'success'
@@ -1051,10 +1042,7 @@ async def test_webhook_does_not_confirm_when_provider_disputes(
     )
     assert pay_resp.status_code == 201
 
-    webhook_resp = await client.post(
-        "/api/v1/payments/webhooks/paystack",
-        json={"event": "charge.success", "data": {"id": "evt_dispute_1", "reference": "wh-dispute-ref"}},
-    )
+    webhook_resp = await post_paystack_webhook(client, {"event": "charge.success", "data": {"id": "evt_dispute_1", "reference": "wh-dispute-ref"}})
     assert webhook_resp.status_code == 200
 
     pay_get = await client.get(f"/api/v1/payments/order/{order_id}", headers=buyer_headers)
@@ -1097,10 +1085,7 @@ async def test_webhook_records_actual_paid_amount_from_provider(
         headers={**buyer_headers, "Idempotency-Key": "wh-amount-pay"},
     )
 
-    webhook_resp = await client.post(
-        "/api/v1/payments/webhooks/paystack",
-        json={"event": "charge.success", "data": {"id": "evt_amount_1", "reference": "wh-amount-ref"}},
-    )
+    webhook_resp = await post_paystack_webhook(client, {"event": "charge.success", "data": {"id": "evt_amount_1", "reference": "wh-amount-ref"}})
     assert webhook_resp.status_code == 200
 
     pay_get = await client.get(f"/api/v1/payments/order/{order_id}", headers=buyer_headers)

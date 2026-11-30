@@ -18,6 +18,8 @@ from app.modules.fulfillment.router import router as fulfillment_router
 from app.modules.knowledge.router import router as knowledge_router
 from app.modules.ledger.router import router as ledger_router
 from app.modules.links.router import router as links_router
+from app.modules.internal.router import router as internal_router
+from app.modules.referrals.router import router as referrals_router
 from app.modules.merchant_console.agent_router import router as agent_router
 from app.modules.merchant_console.router import router as merchant_console_router
 from app.modules.merchants.router import router as merchants_router
@@ -78,6 +80,9 @@ app.include_router(fulfillment_router, prefix=f"{settings.API_V1_STR}/fulfillmen
 app.include_router(knowledge_router, prefix=f"{settings.API_V1_STR}/knowledge", tags=["knowledge"])
 app.include_router(notifications_router, prefix=f"{settings.API_V1_STR}/notifications", tags=["notifications"])
 app.include_router(support_router, prefix=f"{settings.API_V1_STR}/support", tags=["support"])
+# Internal service endpoints (X-Service-Key only) and public tracked redirects.
+app.include_router(internal_router, prefix=settings.API_V1_STR, tags=["internal-service"])
+app.include_router(referrals_router, tags=["referrals"])
 # Merchant console: dashboard list endpoints, resource actions, and agent.
 # Registered last so the module-prefixed routers above take priority on
 # overlapping path segments (e.g. /orders/{id} vs /orders/{id}/accept).

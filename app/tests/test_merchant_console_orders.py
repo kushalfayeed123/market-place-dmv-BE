@@ -177,10 +177,7 @@ async def paid_order(
     ref = pay.json()["provider_reference"]
 
     # 3. Simulate webhook
-    wh = await client.post(
-        "/api/v1/payments/webhooks/paystack",
-        json={"event": "charge.success", "data": {"id": "evt_mc", "reference": ref}},
-    )
+    wh = await post_paystack_webhook(client, {"event": "charge.success", "data": {"id": "evt_mc", "reference": ref}})
     assert wh.status_code == 200, wh.text
 
     # 4. Verify order is 'paid'

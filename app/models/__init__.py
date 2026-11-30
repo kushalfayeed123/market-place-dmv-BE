@@ -7,7 +7,9 @@ SQLAlchemy's declarative Base.metadata before Alembic reads it.
 from app.models.audit_log import AuditLog  # noqa: F401
 from app.models.category import Category  # noqa: F401
 from app.models.commission_plan import CommissionPlan  # noqa: F401
+from app.models.communication_log import CommunicationLog  # noqa: F401
 from app.models.conversation import Conversation  # noqa: F401
+from app.models.external_referral import ExternalReferral  # noqa: F401
 from app.models.digital_asset import DigitalAsset  # noqa: F401
 from app.models.document import Document  # noqa: F401
 from app.models.fulfillment import Fulfillment  # noqa: F401
@@ -31,5 +33,7 @@ from app.models.payout import Payout  # noqa: F401
 from app.models.refresh_token import RefreshToken  # noqa: F401
 from app.models.share_link import ShareLink, share_link_products  # noqa: F401
 from app.models.store import Store  # noqa: F401
+from app.models.unmet_request import UnmetRequest  # noqa: F401
 from app.models.user import User  # noqa: F401
 from app.models.webhook_event import WebhookEvent  # noqa: F401
+from app.models.whatsapp_identity import WhatsAppIdentity  # noqa: F401
