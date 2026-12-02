@@ -443,6 +443,31 @@ class OrderServiceImpl(OrderService):
         except Exception:
             pass
 
+        # Resolve payment status from the latest PaymentTransaction, not just
+        # the order status — orders can be shipped/fulfilled after payment, so
+        # deriving from order.status alone reports null for anything past PAID.
+        payment_status = None
+        try:
+            pt_result = await self._db.execute(
+                select(PaymentTransaction.status)
+                .where(PaymentTransaction.order_id == order.id)
+                .order_by(PaymentTransaction.created_at.desc())
+                .limit(1)
+            )
+            pt_status = pt_result.scalar_one_or_none()
+            if pt_status:
+                payment_status = pt_status
+        except Exception:
+            pass
+        if payment_status is None and order.status in (
+            OrderStatus.PAID.value,
+            OrderStatus.SHIPPED.value,
+            OrderStatus.FULFILLED.value,
+            OrderStatus.PARTIALLY_FULFILLED.value,
+            OrderStatus.ACCEPTED.value,
+        ):
+            payment_status = "paid"
+
         return OrderResponse(
             id=str(order.id),
             order_number=order.order_number,
@@ -455,7 +480,7 @@ class OrderServiceImpl(OrderService):
             merchant_id=merchant_id_str,
             merchant_name=merchant_name,
             buyer_phone=order.buyer_phone,
-            payment_status="paid" if order.status == OrderStatus.PAID.value else None,
+            payment_status=payment_status,
             fulfillment_status=fulfillment_status,
             fulfilled_at=order.fulfilled_at,
             fulfillment_summary=order.fulfillment_summary,
