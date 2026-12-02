@@ -101,6 +101,36 @@ class InAppNotificationSender:
         return DeliveryReceipt("in_app", notification.id)
 
 
+class WhatsAppNotificationSender:
+    """Send WhatsApp notifications via the gateway's /internal/whatsapp/send endpoint."""
+
+    async def send(
+        self, notification: NotificationResponse, recipient: str | None
+    ) -> DeliveryReceipt:
+        import httpx
+
+        from app.core.config import settings
+
+        wa_id = notification.recipient or notification.user_id
+        if not wa_id:
+            raise ValueError("WhatsApp notification has no recipient")
+
+        wa_id = wa_id.lstrip("+")
+
+        payload = {"wa_id": wa_id, "message": notification.body}
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.post(
+                f"{settings.AGENT_GATEWAY_URL}/internal/whatsapp/send",
+                json=payload,
+                headers={"X-Service-Key": settings.INTERNAL_SERVICE_KEY},
+            )
+        if resp.status_code != 200:
+            raise RuntimeError(
+                f"WhatsApp send failed: {resp.status_code} {resp.text}"
+            )
+        return DeliveryReceipt("whatsapp", resp.json().get("status", "sent"))
+
+
 class NotificationDelivery:
     """Routes notifications to replaceable channel-specific sender adapters."""
 
@@ -112,6 +142,7 @@ class NotificationDelivery:
                 NotificationChannel.EMAIL.value: EmailNotificationSender(),
                 NotificationChannel.SMS.value: SmsNotificationSender(),
                 NotificationChannel.IN_APP.value: InAppNotificationSender(),
+                NotificationChannel.WHATSAPP.value: WhatsAppNotificationSender(),
             }
         )
 

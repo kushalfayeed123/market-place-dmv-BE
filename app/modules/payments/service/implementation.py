@@ -502,7 +502,7 @@ class PaymentServiceImpl(PaymentService):
                         NotificationCreate(
                             merchant_id=m_id,
                             type=NotificationType.MERCHANT_NEW_ORDER.value,
-                            channel=NotificationChannel.PUSH.value,
+                            channel=NotificationChannel.WHATSAPP.value,
                             subject=f"New order paid — {order.order_number}",
                             body=(
                                 f"Order {order.order_number} has been paid "
@@ -764,13 +764,16 @@ class PaymentServiceImpl(PaymentService):
             return WebhookResponse(
                 status="error",
                 message="Webhook processing failed internally — logged for retry.",
-                event_id=event_id,
+                event_id=str(event_id),
             )
 
     async def _handle_webhook_inner(
         self, provider: str, event_type: str, event_id: str, payload: bytes
     ) -> WebhookResponse:
         """Actual webhook processing (idempotent, signature already verified)."""
+        # Coerce event_id to string — Paystack may send numeric IDs
+        event_id = str(event_id)
+
         # Check if we've already processed this webhook (idempotency)
         result = await self._db.execute(
             select(WebhookEvent).where(

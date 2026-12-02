@@ -388,13 +388,16 @@ async def handle_webhook(
 
     # Extract event details from payload
     event_type = payload.get("event")
-    event_id = payload.get("data", {}).get("id") or payload.get("data", {}).get("reference")
+    raw_event_id = payload.get("data", {}).get("id") or payload.get("data", {}).get("reference")
 
-    if not event_type or not event_id:
+    if not event_type or raw_event_id is None:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Missing required event fields",
         )
+
+    # Coerce to string — Paystack sends numeric IDs (e.g. 6820726379)
+    event_id = str(raw_event_id)
 
     try:
         return await service.handle_webhook(provider, event_type, event_id, body)

@@ -108,3 +108,26 @@ async def test_webhook_invalid_signature_still_401(client: AsyncClient, monkeypa
         },
     )
     assert resp.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_webhook_numeric_event_id_accepted(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+):
+    """Regression for production bug: Paystack sends data.id as a NUMBER
+    (e.g. 6820726379), not a string.  The router must coerce it to str so
+    WebhookResponse validation does not throw a 500."""
+    monkeypatch.setattr(settings, "PAYSTACK_SECRET_KEY", "sk_test_your_test_key_here")
+    body = json.dumps({
+        "event": "charge.success",
+        "data": {"id": 6820726379, "reference": "ord_test_abc_123"},
+    }).encode()
+    resp = await client.post(
+        WEBHOOK_URL,
+        content=body,
+        headers={"Content-Type": "application/json"},
+    )
+    assert resp.status_code == 200, f"expected 200, got {resp.status_code}: {resp.text}"
+    data = resp.json()
+    assert data["status"] == "success"
+    assert data["event_id"] == "6820726379"  # coerced to string

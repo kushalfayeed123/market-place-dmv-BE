@@ -24,7 +24,6 @@ from sqlalchemy import (
 class NotificationChannel(PyEnum):
     EMAIL = "email"
     SMS = "sms"
-    PUSH = "push"
     IN_APP = "in_app"
     WHATSAPP = "whatsapp"
 
