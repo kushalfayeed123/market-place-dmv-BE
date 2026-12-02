@@ -26,6 +26,7 @@ from app.models.product import FulfillmentKind, Product, ProductStatus
 from app.models.product_variant import ProductVariant
 from app.models.store import Store
 from app.models.user import Gender, User, UserRole
+from app.tests.conftest import post_paystack_webhook
 
 # ── Fixtures ─────────────────────────────────────────────────────────────────
 

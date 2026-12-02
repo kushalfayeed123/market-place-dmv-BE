@@ -28,6 +28,7 @@ from app.modules.payments.providers.base import (
     PaymentVerificationResult,
 )
 from app.modules.payments.providers.paystack import PaystackProvider
+from app.tests.conftest import post_paystack_webhook
 from httpx import AsyncClient
 
 
@@ -740,6 +741,7 @@ async def test_paystack_initialize_sends_direct_subaccount_and_commission(
             return FakeResponse()
 
     monkeypatch.setattr(PaystackProvider, "_configured", True)
+    monkeypatch.setattr(PaystackProvider, "_is_live", True)
     monkeypatch.setattr(
         "app.modules.payments.providers.paystack.httpx.AsyncClient", FakeClient
     )
@@ -769,6 +771,8 @@ async def test_online_payment_requires_matching_merchant_subaccount(
         pytest.fail("Payment initialization must not run without a matching subaccount")
 
     monkeypatch.setattr(PaystackProvider, "initialize_transaction", initialize)
+    # Simulate a production (live) key so the payout-account requirement is enforced.
+    monkeypatch.setattr(PaystackProvider, "_is_live", True)
     checkout = await client.post(
         "/api/v1/orders/checkout",
         json={

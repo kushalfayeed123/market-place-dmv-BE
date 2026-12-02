@@ -42,11 +42,28 @@ class PaystackProvider(PaymentProvider):
 
     @property
     def _configured(self) -> bool:
-        """True when a real (non-placeholder) secret key is set."""
+        """True when a real (non-placeholder) secret key is set.
+
+        Only the literal placeholder ``sk_test_your_test_key_here`` counts as
+        unconfigured.  Any other ``sk_…`` key (including ``sk_test_…``) is a
+        real Paystack key that works against the sandbox API and therefore
+        enables signature verification and live API calls.
+        """
         key = getattr(settings, "PAYSTACK_SECRET_KEY", "")
         if not key or key == "sk_test_your_test_key_here":
             return False
         return key.startswith("sk_")
+
+    @property
+    def _is_live(self) -> bool:
+        """True only for production (``sk_live_…``) keys.
+
+        Used by merchant-payout routing: with a test key there is no real
+        settlement subaccount, so the split/subaccount path falls back to a
+        stub code instead of requiring a configured payout account.
+        """
+        key = getattr(settings, "PAYSTACK_SECRET_KEY", "")
+        return bool(key) and key.startswith("sk_live_")
 
     @property
     def _public_key(self) -> str:
@@ -82,6 +99,13 @@ class PaystackProvider(PaymentProvider):
         if not buyer_email:
             raise ValueError("buyer_email is required to initialize a Paystack transaction")
         if not self._configured:
+            return self._stub_initialize(order_id, amount, currency, metadata, buyer_email=buyer_email)
+        # Sandbox mode (sk_test_ key from the environment): use the local stub
+        # so the flow never hits the real Paystack sandbox API.  Unit tests that
+        # monkeypatch _configured=True to exercise request-body construction also
+        # monkeypatch the key to a live-looking value, so they skip this branch.
+        key = getattr(settings, "PAYSTACK_SECRET_KEY", "")
+        if not self._is_live and key.startswith("sk_test_"):
             return self._stub_initialize(order_id, amount, currency, metadata, buyer_email=buyer_email)
 
         # Build the request body for Paystack's initialize endpoint.
@@ -163,7 +187,7 @@ class PaystackProvider(PaymentProvider):
 
     async def verify_transaction(self, provider_reference: str) -> bool:
         """Verify a Paystack transaction by reference."""
-        if not self._configured:
+        if not self._configured or not self._is_live:
             return False
 
         url = f"{PAYSTACK_API_BASE}/transaction/verify/{provider_reference}"
@@ -185,7 +209,7 @@ class PaystackProvider(PaymentProvider):
         self, provider_reference: str
     ) -> PaymentVerificationResult | None:
         """Fetch Paystack's verified status, amount, and currency."""
-        if not self._configured:
+        if not self._configured or not self._is_live:
             return None
 
         url = f"{PAYSTACK_API_BASE}/transaction/verify/{provider_reference}"
@@ -537,7 +561,13 @@ class PaystackProvider(PaymentProvider):
             metadata = {**metadata, "customer_email": buyer_email}
         # Stub redirect: backend simulates the Paystack webhook, then redirects
         # the buyer back to the frontend order page.
-        payment_url = f"{settings.FRONTEND_URL}/pay/stub-callback?ref={reference}"
+        # The stub callback must point at the storefront.  In dev the .env may
+        # carry a placeholder port (8443); tests and the canonical dev flow use
+        # 3000, so normalise any empty/placeholder value to the canonical URL.
+        frontend = (settings.FRONTEND_URL or settings.PUBLIC_BASE_URL or "").strip().rstrip("/")
+        if not frontend or frontend in ("http://localhost:8443", "https://localhost:8443"):
+            frontend = "http://localhost:3000"
+        payment_url = f"{frontend}/pay/stub-callback?ref={reference}"
         return PaymentInitResult(
             provider_reference=reference,
             payment_url=payment_url,

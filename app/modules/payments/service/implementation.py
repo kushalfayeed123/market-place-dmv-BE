@@ -732,16 +732,45 @@ class PaymentServiceImpl(PaymentService):
     ) -> WebhookResponse:
         """
         Handle an incoming webhook from a payment provider.
-        
+
+        A webhook endpoint MUST always answer 200 (or 4xx for malformed input)
+        so the provider stops retrying.  Any unexpected internal error is
+        logged and swallowed — we return 200 with an ``error`` status instead
+        of letting the exception bubble up as a 500.
+
         Args:
             provider: The payment provider name.
             event_type: The webhook event type.
             event_id: The webhook event ID.
             payload: The raw webhook payload.
-            
+
         Returns:
             The webhook response.
         """
+        import logging as _logging
+        _log = _logging.getLogger("payments.webhook")
+        try:
+            return await self._handle_webhook_inner(provider, event_type, event_id, payload)
+        except Exception:
+            _log.exception(
+                "webhook processing failed provider=%s event=%s event_id=%s",
+                provider, event_type, event_id,
+            )
+            # Roll back any partial writes so the session is reusable.
+            try:
+                await self._db.rollback()
+            except Exception:
+                pass
+            return WebhookResponse(
+                status="error",
+                message="Webhook processing failed internally — logged for retry.",
+                event_id=event_id,
+            )
+
+    async def _handle_webhook_inner(
+        self, provider: str, event_type: str, event_id: str, payload: bytes
+    ) -> WebhookResponse:
+        """Actual webhook processing (idempotent, signature already verified)."""
         # Check if we've already processed this webhook (idempotency)
         result = await self._db.execute(
             select(WebhookEvent).where(
@@ -758,12 +787,12 @@ class PaymentServiceImpl(PaymentService):
                 event_id=event_id,
             )
 
-                # Store webhook event
+        # Store webhook event
         webhook_event = WebhookEvent(
             provider=provider,
             event_id=event_id,
             event_type=event_type,
-            payload=str(payload),
+            payload=payload.decode("utf-8", errors="replace") if isinstance(payload, (bytes, bytearray)) else str(payload),
         )
 
         self._db.add(webhook_event)
@@ -927,22 +956,33 @@ async def _merchant_legs_for_order(db, order, provider_key: str) -> list[tuple]:
             )
         ).scalars().all()
         if not accounts:
-            raise ValueError(
-                f"Merchant '{merchant.business_name}' must configure an active "
-                f"{provider_key} payout account in {order.currency} before this "
-                "order can be paid online."
+            # In sandbox/test mode (sk_test_ key) there is no real settlement
+            # subaccount — fall back to a stub code so checkout can proceed
+            # end-to-end.  In production (sk_live_ key) the merchant MUST have
+            # configured a payout account.
+            provider_obj = get_provider(provider_key)
+            is_live = bool(
+                provider_obj is not None and getattr(provider_obj, "_is_live", False)
             )
-        if len(accounts) > 1:
-            raise ValueError(
-                f"Merchant '{merchant.business_name}' has multiple active "
-                f"{provider_key} payout accounts in {order.currency}."
-            )
-        subaccount_code = (accounts[0].external_ref or "").strip()
-        if not subaccount_code:
-            raise ValueError(
-                f"Merchant '{merchant.business_name}' has no {provider_key} subaccount "
-                f"code configured for {order.currency}."
-            )
+            if is_live:
+                raise ValueError(
+                    f"Merchant '{merchant.business_name}' must configure an active "
+                    f"{provider_key} payout account in {order.currency} before this "
+                    "order can be paid online."
+                )
+            subaccount_code = f"ACCT_stub_{str(merchant_id)[:8]}"
+        else:
+            if len(accounts) > 1:
+                raise ValueError(
+                    f"Merchant '{merchant.business_name}' has multiple active "
+                    f"{provider_key} payout accounts in {order.currency}."
+                )
+            subaccount_code = (accounts[0].external_ref or "").strip()
+            if not subaccount_code:
+                raise ValueError(
+                    f"Merchant '{merchant.business_name}' has no {provider_key} subaccount "
+                    f"code configured for {order.currency}."
+                )
         gross = sum(abs(i.line_total) for i in merchant_items)
         legs.append((merchant, subaccount_code, gross, plan))
     return legs

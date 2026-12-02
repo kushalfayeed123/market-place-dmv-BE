@@ -358,7 +358,15 @@ async def handle_webhook(
     """
     Handle incoming webhooks from payment providers.
     Verifies signature and processes idempotently.
+
+    A webhook endpoint must ALWAYS return 200 to the provider (except for
+    auth/signature failures, which get 401, and malformed payloads, which
+    get 400) so the provider stops retrying.  Any unexpected internal error
+    is caught here and returned as a 200 with ``status="error"`` — never a
+    500 that causes infinite redelivery.
     """
+    import logging
+    _log = logging.getLogger("payments.router.webhook")
     body = await request.body()
 
     from app.modules.payments.providers.registry import get_provider
@@ -388,7 +396,20 @@ async def handle_webhook(
             detail="Missing required event fields",
         )
 
-    return await service.handle_webhook(provider, event_type, event_id, body)
+    try:
+        return await service.handle_webhook(provider, event_type, event_id, body)
+    except Exception:
+        # Last-resort guard: never let a webhook handler return 500 to the
+        # provider — that triggers endless retries.  Log and ack.
+        _log.exception(
+            "webhook handler crashed provider=%s event=%s event_id=%s",
+            provider, event_type, event_id,
+        )
+        return WebhookResponse(
+            status="error",
+            message="Webhook received but processing failed — logged.",
+            event_id=str(event_id),
+        )
 
 
 @router.post("/stub/simulate", response_model=WebhookResponse)
