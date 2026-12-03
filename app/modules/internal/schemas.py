@@ -50,6 +50,20 @@ class WaEmailCodeResponse(BaseModel):
     detail: Optional[str] = None
 
 
+class WaLinkRequest(BaseModel):
+    """Link a WhatsApp number to an EXISTING web account after the email
+    verification code has been confirmed.  The caller (gateway) must have
+    verified the code via /whatsapp/email-code/verify first."""
+    wa_id: str
+    email: str
+    display_name_hint: Optional[str] = None
+
+
+class WaLinkResponse(BaseModel):
+    user_id: str
+    linked: bool  # True when a new identity row was created; False when already linked
+
+
 class WaSessionTokenRequest(BaseModel):
     wa_id: str
 

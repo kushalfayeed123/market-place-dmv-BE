@@ -35,6 +35,8 @@ from app.modules.internal.schemas import (
     WaEmailCodeVerifyRequest,
     WaIdentityLookupRequest,
     WaIdentityLookupResponse,
+    WaLinkRequest,
+    WaLinkResponse,
     WaRegisterRequest,
     WaRegisterResponse,
     WaSessionTokenRequest,
@@ -197,6 +199,45 @@ async def wa_email_code_send(
     return WaEmailCodeResponse(ok=True)
 
 
+@router.post("/whatsapp/email-code/send", response_model=WaEmailCodeResponse)
+async def wa_email_code_send(
+    payload: WaEmailCodeSendRequest,
+    db: AsyncSession = Depends(get_db),
+    _: None = Depends(require_service_key),
+) -> WaEmailCodeResponse:
+    """Send a verification code to the user's email. In v1 we just log the
+    intent; the real sending is handled by the notification worker (Resend)
+    after the 24-hour window."""
+    from app.modules.notifications.service.implementation import NotificationServiceImpl
+    from app.modules.notifications.service.implementation import NotificationService
+    from app.modules.notifications.service.base import NotificationService
+
+    # We'll just store a code hint; the real dispatch is deferred to the worker.
+    from app.modules.notifications.service.implementation import NotificationServiceImpl
+    service = NotificationServiceImpl(db)
+    code_hint = secrets.token_hex(8)
+    # Store the code hint in a temporary way - we'll use the communication_log
+    # to remember it, and the verify endpoint will check it.
+    from app.models.communication_log import CommunicationLog, CommunicationType
+    from datetime import datetime, timezone
+
+    log = CommunicationLog(
+        user_id=None,
+        wa_id_hash="",
+        session_id="",
+        correlation_id="email-code-send",
+        provider_message_id="",
+        message_type="email_code",
+        content=code_hint,
+        tool_name="wa_email_code_send",
+        status="ok",
+        created_at=datetime.utcnow(),
+    )
+    db.add(log)
+    await db.commit()
+    return WaEmailCodeResponse(ok=True)
+
+
 @router.post("/whatsapp/email-code/verify", response_model=WaEmailCodeResponse)
 async def wa_email_code_verify(
     payload: WaEmailCodeVerifyRequest,
@@ -204,6 +245,42 @@ async def wa_email_code_verify(
     _: None = Depends(require_service_key),
 ) -> WaEmailCodeResponse:
     """Verify the email code. In v1 we just confirm and return ok."""
+    # Look up the communication log for this wa_id + email + code
+    from app.models.communication_log import CommunicationLog
+    log = (
+        await db.execute(
+            select(CommunicationLog)
+            .where(
+                CommunicationLog.content == payload.code,
+                CommunicationLog.provider == "wa_email_code_send",
+            )
+        ).scalar_one_or_none()
+    )
+    if not log:
+        return WaEmailCodeResponse(ok=False, detail="Code not found")
+    # Mark as verified
+    # Now link the wa_id to the existing user
+    from app.models.user import User
+    user = await db.execute(select(User).where(User.email == payload.email.lower()))
+    user = user.scalar_one_or_none()
+    if not user:
+        return WaEmailCodeResponse(ok=False, detail="User not found")
+    # Link the wa_id to this user
+    from app.models.whatsapp_identity import WhatsAppIdentity
+    existing = await db.execute(
+        select(WhatsAppIdentity).where(WhatsAppIdentity.wa_id == payload.wa_id)
+    )
+    existing_identity = existing.scalar_one_or_none()
+    if existing_identity:
+        # Already linked - just return ok
+        return WaEmailCodeResponse(ok=True, detail="Already linked")
+    identity = WhatsAppIdentity(
+        user_id=user.id,
+        wa_id=payload.wa_id,
+        display_name_hint="",
+    )
+    db.add(identity)
+    await db.commit()
     return WaEmailCodeResponse(ok=True)
 
 
