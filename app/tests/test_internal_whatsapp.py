@@ -144,6 +144,151 @@ async def test_register_existing_email_conflict_no_enumeration(client: AsyncClie
     assert row is None
 
 
+# ── Email OTP + link flow ──────────────────────────────────────────────────
+
+@pytest.fixture
+def fake_redis(monkeypatch):
+    """In-memory Redis stand-in for the OTP store (no real Redis in tests)."""
+    import fakeredis.aioredis as fakeredis
+
+    client = fakeredis.FakeRedis(decode_responses=True)
+    import app.core.rate_limit as rl
+
+    monkeypatch.setattr(rl, "redis_client", client)
+    return client
+
+
+@pytest.mark.asyncio
+async def test_email_code_send_and_verify_links_wa_id(client: AsyncClient, db, fake_redis):
+    """Full OTP→link flow: existing web user, send code, verify code, wa_id linked."""
+    from app.models.user import Gender, UserRole, UserStatus
+
+    existing = User(
+        email="linkme@example.com",
+        password_hash="hash",
+        role=UserRole.BUYER,
+        status=UserStatus.ACTIVE.value,
+        gender=Gender.UNSET,
+    )
+    db.add(existing)
+    await db.commit()
+
+    wa = "2348000000010"
+    # 1. Send code
+    send = await client.post(
+        "/api/v1/internal/whatsapp/email-code/send",
+        json={"wa_id": wa, "email": "linkme@example.com"},
+        headers=HEADERS,
+    )
+    assert send.status_code == 200
+    assert send.json()["ok"] is True
+    # Code is stored in Redis under the hashed key
+    from hashlib import sha256 as _sha
+
+    key = f"wa:email:otp:{_sha(wa.encode()).hexdigest()}:{_sha(b'linkme@example.com').hexdigest()}"
+    code = await fake_redis.get(key)
+    assert code is not None and len(code) == 6
+
+    # 2. Wrong code rejected
+    bad = await client.post(
+        "/api/v1/internal/whatsapp/email-code/verify",
+        json={"wa_id": wa, "email": "linkme@example.com", "code": "000000" if code != "000000" else "111111"},
+        headers=HEADERS,
+    )
+    assert bad.json()["ok"] is False
+
+    # 3. Correct code accepted and links the wa_id
+    ok = await client.post(
+        "/api/v1/internal/whatsapp/email-code/verify",
+        json={"wa_id": wa, "email": "linkme@example.com", "code": code},
+        headers=HEADERS,
+    )
+    assert ok.status_code == 200
+    assert ok.json()["ok"] is True
+
+    # WhatsAppIdentity row created linking wa_id → existing user
+    row = (await db.execute(
+        select(WhatsAppIdentity).where(WhatsAppIdentity.wa_id == wa)
+    )).scalar_one_or_none()
+    assert row is not None
+    assert str(row.user_id) == str(existing.id)
+
+    # Code is single-use: second verify with same code fails
+    again = await client.post(
+        "/api/v1/internal/whatsapp/email-code/verify",
+        json={"wa_id": wa, "email": "linkme@example.com", "code": code},
+        headers=HEADERS,
+    )
+    assert again.json()["ok"] is False
+
+
+@pytest.mark.asyncio
+async def test_email_code_verify_unknown_code(client: AsyncClient, db, fake_redis):
+    resp = await client.post(
+        "/api/v1/internal/whatsapp/email-code/verify",
+        json={"wa_id": "2348000000011", "email": "nobody@example.com", "code": "123456"},
+        headers=HEADERS,
+    )
+    assert resp.status_code == 200
+    assert resp.json()["ok"] is False
+
+
+@pytest.mark.asyncio
+async def test_email_code_too_many_attempts(client: AsyncClient, db, fake_redis):
+    """After WA_EMAIL_CODE_MAX_ATTEMPTS wrong tries the code is invalidated."""
+    from app.models.user import Gender, UserRole, UserStatus
+
+    u = User(
+        email="spam@example.com", password_hash="h",
+        role=UserRole.BUYER, status=UserStatus.ACTIVE.value, gender=Gender.UNSET,
+    )
+    db.add(u)
+    await db.commit()
+    wa = "2348000000012"
+    await client.post(
+        "/api/v1/internal/whatsapp/email-code/send",
+        json={"wa_id": wa, "email": "spam@example.com"}, headers=HEADERS,
+    )
+    from hashlib import sha256 as _sha
+
+    key = f"wa:email:otp:{_sha(wa.encode()).hexdigest()}:{_sha(b'spam@example.com').hexdigest()}"
+    real_code = await fake_redis.get(key)
+    wrong = "000000" if real_code != "000000" else "111111"
+    for _ in range(5):
+        r = await client.post(
+            "/api/v1/internal/whatsapp/email-code/verify",
+            json={"wa_id": wa, "email": "spam@example.com", "code": wrong},
+            headers=HEADERS,
+        )
+        assert r.json()["ok"] is False
+    # 6th attempt (even with the CORRECT code) must fail — code invalidated
+    r = await client.post(
+        "/api/v1/internal/whatsapp/email-code/verify",
+        json={"wa_id": wa, "email": "spam@example.com", "code": real_code},
+        headers=HEADERS,
+    )
+    assert r.json()["ok"] is False
+
+
+@pytest.mark.asyncio
+async def test_link_requires_verified_otp(client: AsyncClient, db, fake_redis):
+    """POST /whatsapp/link must 403 if the OTP was not verified first."""
+    from app.models.user import Gender, UserRole, UserStatus
+
+    u = User(
+        email="guard@example.com", password_hash="h",
+        role=UserRole.BUYER, status=UserStatus.ACTIVE.value, gender=Gender.UNSET,
+    )
+    db.add(u)
+    await db.commit()
+    resp = await client.post(
+        "/api/v1/internal/whatsapp/link",
+        json={"wa_id": "2348000000013", "email": "guard@example.com"},
+        headers=HEADERS,
+    )
+    assert resp.status_code == 403
+
+
 # ── Session token ──────────────────────────────────────────────────────────
 
 @pytest.mark.asyncio

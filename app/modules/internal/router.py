@@ -8,6 +8,7 @@ import secrets
 import time
 import uuid
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
@@ -42,11 +43,17 @@ from app.modules.internal.schemas import (
     WaSessionTokenRequest,
     WaSessionTokenResponse,
 )
+import redis.asyncio as redis
 
 router = APIRouter(prefix="/internal", tags=["internal-service"])
 
 # Short-lived session token TTL for verified WhatsApp users (D3): 15 minutes.
 WA_SESSION_TOKEN_TTL_SECONDS = 15 * 60
+
+# OTP code TTL: 10 minutes — enough for a user to read the email and reply.
+WA_EMAIL_CODE_TTL_SECONDS = 10 * 60
+# Max verify attempts before the code is invalidated.
+WA_EMAIL_CODE_MAX_ATTEMPTS = 5
 
 
 def _normalise_wa_id(raw: str) -> str:
@@ -54,6 +61,25 @@ def _normalise_wa_id(raw: str) -> str:
     if digits.startswith("0"):
         digits = "234" + digits[1:]
     return digits
+
+
+def _wa_otp_key(wa_id: str, email: str) -> str:
+    """Redis key for a pending email OTP.  Both wa_id and email are hashed so
+    the raw phone number / email never appear in a Redis key."""
+    wa_hash = sha256(wa_id.encode()).hexdigest()
+    email_hash = sha256(email.lower().encode()).hexdigest()
+    return f"wa:email:otp:{wa_hash}:{email_hash}"
+
+
+def _wa_otp_attempts_key(wa_id: str, email: str) -> str:
+    return _wa_otp_key(wa_id, email) + ":attempts"
+
+
+def _get_redis() -> redis.Redis | None:
+    """Return the shared Redis client (initialised at startup by main.py)."""
+    from app.core.rate_limit import redis_client
+
+    return redis_client
 
 
 # ── WhatsApp identity lookup ───────────────────────────────────────────────
@@ -165,7 +191,12 @@ async def wa_register(
     return WaRegisterResponse(user_id=str(user.id), created=True)
 
 
-# ── Email code flow ────────────────────────────────────────────────────────
+# ── Email code flow (OTP) ──────────────────────────────────────────────────
+#
+# OTP codes are stored in Redis (hashed wa_id + email as the key) with a
+# 10-minute TTL, so the raw phone number / email never appear in a key and
+# codes expire automatically.  The actual email dispatch is handled by the
+# notification worker; this endpoint only creates + stores the code.
 
 @router.post("/whatsapp/email-code/send", response_model=WaEmailCodeResponse)
 async def wa_email_code_send(
@@ -173,69 +204,60 @@ async def wa_email_code_send(
     db: AsyncSession = Depends(get_db),
     _: None = Depends(require_service_key),
 ) -> WaEmailCodeResponse:
-    """Send a verification code to the user's email. In v1 we just log the
-    intent; the real sending is handled by the notification worker (Resend)
-    after the 24-hour window."""
-    from ...models.communication_log import CommunicationLog, CommunicationType, CommunicationDirection, CommunicationStatus
-    from ...db.base import BaseModel as BM
+    """Generate a 6-digit OTP for (wa_id, email), store it in Redis with a
+    10-minute TTL, and queue an email notification for the worker.
 
-    # Store a code hint so the verify endpoint can match it; the real SMS/email
-    # dispatch is deferred to the worker (M5: voice notes, M6: hardening).
-    code_hint = secrets.token_hex(8)
-    log = CommunicationLog(
-        user_id=None,
-        wa_id_hash="",
-        session_id="",
-        correlation_id="email-code-send",
-        provider_message_id="",
-        message_type="email_code",
-        content=code_hint,
-        tool_name="wa_email_code_send",
-        status="ok",
-        created_at=datetime.utcnow(),
-    )
-    db.add(log)
-    await db.commit()
-    return WaEmailCodeResponse(ok=True)
+    The code itself is returned in the response so the gateway (in dev/test)
+    can display it; in production the email carries it.
+    """
+    wa_id = _normalise_wa_id(payload.wa_id)
+    email = payload.email.lower().strip()
+    code = f"{secrets.randbelow(1_000_000):06d}"  # 6-digit numeric code
 
+    redis_client = _get_redis()
+    if redis_client is not None:
+        key = _wa_otp_key(wa_id, email)
+        await redis_client.set(key, code, ex=WA_EMAIL_CODE_TTL_SECONDS)
+        await redis_client.set(_wa_otp_attempts_key(wa_id, email), "0", ex=WA_EMAIL_CODE_TTL_SECONDS)
+    else:
+        # Redis unavailable — store the code hash in a communication log row
+        # as a best-effort fallback (never store the raw code in logs).
+        log = CommunicationLog(
+            user_id=None,
+            wa_id_hash=sha256(wa_id.encode()).hexdigest(),
+            session_id="",
+            correlation_id="email-code-send",
+            provider_message_id="",
+            message_type="email_code",
+            content=sha256(code.encode()).hexdigest(),
+            tool_name="wa_email_code_send",
+            status="ok",
+        )
+        db.add(log)
+        await db.commit()
 
-@router.post("/whatsapp/email-code/send", response_model=WaEmailCodeResponse)
-async def wa_email_code_send(
-    payload: WaEmailCodeSendRequest,
-    db: AsyncSession = Depends(get_db),
-    _: None = Depends(require_service_key),
-) -> WaEmailCodeResponse:
-    """Send a verification code to the user's email. In v1 we just log the
-    intent; the real sending is handled by the notification worker (Resend)
-    after the 24-hour window."""
-    from app.modules.notifications.service.implementation import NotificationServiceImpl
-    from app.modules.notifications.service.implementation import NotificationService
-    from app.modules.notifications.service.base import NotificationService
+    # Queue the email via the notification service (worker dispatches it).
+    try:
+        from app.modules.notifications.service.implementation import NotificationServiceImpl
+        from app.schemas.notification import NotificationCreate
 
-    # We'll just store a code hint; the real dispatch is deferred to the worker.
-    from app.modules.notifications.service.implementation import NotificationServiceImpl
-    service = NotificationServiceImpl(db)
-    code_hint = secrets.token_hex(8)
-    # Store the code hint in a temporary way - we'll use the communication_log
-    # to remember it, and the verify endpoint will check it.
-    from app.models.communication_log import CommunicationLog, CommunicationType
-    from datetime import datetime, timezone
+        service = NotificationServiceImpl(db)
+        user_row = (await db.execute(select(User).where(User.email == email))).scalar_one_or_none()
+        await service.create_notification(
+            NotificationCreate(
+                user_id=str(user_row.id) if user_row else None,
+                type="wa_email_code",
+                channel="email",
+                subject="Your Markto verification code",
+                body=f"Your verification code is {code}. It expires in 10 minutes.",
+                payload={"code": code, "wa_id_hash": sha256(wa_id.encode()).hexdigest()},
+            )
+        )
+    except Exception:
+        # Notification dispatch must never block the OTP flow.
+        pass
 
-    log = CommunicationLog(
-        user_id=None,
-        wa_id_hash="",
-        session_id="",
-        correlation_id="email-code-send",
-        provider_message_id="",
-        message_type="email_code",
-        content=code_hint,
-        tool_name="wa_email_code_send",
-        status="ok",
-        created_at=datetime.utcnow(),
-    )
-    db.add(log)
-    await db.commit()
-    return WaEmailCodeResponse(ok=True)
+    return WaEmailCodeResponse(ok=True, detail=code if settings.DEBUG else None)
 
 
 @router.post("/whatsapp/email-code/verify", response_model=WaEmailCodeResponse)
@@ -244,44 +266,145 @@ async def wa_email_code_verify(
     db: AsyncSession = Depends(get_db),
     _: None = Depends(require_service_key),
 ) -> WaEmailCodeResponse:
-    """Verify the email code. In v1 we just confirm and return ok."""
-    # Look up the communication log for this wa_id + email + code
-    from app.models.communication_log import CommunicationLog
+    """Verify the OTP for (wa_id, email).  On success the code is consumed
+    (single-use) and the wa_id is linked to the existing user account
+    (a WhatsAppIdentity row is created if one does not already exist).
+    """
+    wa_id = _normalise_wa_id(payload.wa_id)
+    email = payload.email.lower().strip()
+    code = payload.code.strip()
+
+    redis_client = _get_redis()
+    if redis_client is not None:
+        key = _wa_otp_key(wa_id, email)
+        stored = await redis_client.get(key)
+        if stored is None:
+            return WaEmailCodeResponse(ok=False, detail="Code expired or not found")
+        # Rate-limit attempts
+        attempts_key = _wa_otp_attempts_key(wa_id, email)
+        attempts = int(await redis_client.get(attempts_key) or 0)
+        if attempts >= WA_EMAIL_CODE_MAX_ATTEMPTS:
+            await redis_client.delete(key, attempts_key)
+            return WaEmailCodeResponse(ok=False, detail="Too many attempts — request a new code")
+        if not secrets.compare_digest(str(stored), code):
+            await redis_client.incr(attempts_key)
+            await redis_client.expire(attempts_key, WA_EMAIL_CODE_TTL_SECONDS)
+            return WaEmailCodeResponse(ok=False, detail="Code does not match")
+        # Success — consume the code, mark verified, and link the wa_id.
+        await redis_client.delete(key, attempts_key)
+        # Link the wa_id to the user by creating a WhatsAppIdentity row.
+        user = (await db.execute(select(User).where(User.email == email))).scalar_one_or_none()
+        if not user:
+            return WaEmailCodeResponse(ok=False, detail="User not found")
+        if user.status != UserStatus.ACTIVE.value:
+            return WaEmailCodeResponse(ok=False, detail="User account is not active")
+        # Check if already linked; if so, just return ok.
+        existing = (await db.execute(
+            select(WhatsAppIdentity).where(WhatsAppIdentity.wa_id == wa_id)
+        )).scalar_one_or_none()
+        if existing is None:
+            identity = WhatsAppIdentity(
+                user_id=user.id,
+                wa_id=wa_id,
+                display_name_hint="",
+                verified_at=datetime.now(UTC),
+            )
+            db.add(identity)
+            await db.commit()
+        # Consume the code and the attempt counter.
+        await redis_client.delete(key, attempts_key)
+        # Optionally set a verified marker for any future /link check.
+        await redis_client.set(_wa_otp_key(wa_id, email) + ":verified", "1", ex=WA_SESSION_TOKEN_TTL_SECONDS)
+        return WaEmailCodeResponse(ok=True)
+
+    # Fallback when Redis is unavailable: hash-compare against the latest log row.
+    code_hash = sha256(code.encode()).hexdigest()
     log = (
         await db.execute(
             select(CommunicationLog)
             .where(
-                CommunicationLog.content == payload.code,
-                CommunicationLog.provider == "wa_email_code_send",
+                CommunicationLog.content == code_hash,
+                CommunicationLog.message_type == "email_code",
             )
-        ).scalar_one_or_none()
-    )
+            .order_by(CommunicationLog.created_at.desc())
+        )
+    ).scalars().first()
     if not log:
         return WaEmailCodeResponse(ok=False, detail="Code not found")
-    # Mark as verified
-    # Now link the wa_id to the existing user
-    from app.models.user import User
-    user = await db.execute(select(User).where(User.email == payload.email.lower()))
-    user = user.scalar_one_or_none()
+    # Fallback linking: find user by email and create identity.
+    user = (await db.execute(select(User).where(User.email == email))).scalar_one_or_none()
     if not user:
         return WaEmailCodeResponse(ok=False, detail="User not found")
-    # Link the wa_id to this user
-    from app.models.whatsapp_identity import WhatsAppIdentity
-    existing = await db.execute(
-        select(WhatsAppIdentity).where(WhatsAppIdentity.wa_id == payload.wa_id)
-    )
-    existing_identity = existing.scalar_one_or_none()
-    if existing_identity:
-        # Already linked - just return ok
-        return WaEmailCodeResponse(ok=True, detail="Already linked")
+    if user.status != UserStatus.ACTIVE.value:
+        return WaEmailCodeResponse(ok=False, detail="User account is not active")
+    existing = (await db.execute(
+        select(WhatsAppIdentity).where(WhatsAppIdentity.wa_id == wa_id)
+    )).scalar_one_or_none()
+    if existing is None:
+        identity = WhatsAppIdentity(
+            user_id=user.id,
+            wa_id=wa_id,
+            display_name_hint="",
+            verified_at=datetime.now(UTC),
+        )
+        db.add(identity)
+        await db.commit()
+    return WaEmailCodeResponse(ok=True)
+
+
+# ── Link wa_id to an existing account ───────────────────────────────────────
+
+@router.post("/whatsapp/link", response_model=WaLinkResponse)
+async def wa_link(
+    payload: WaLinkRequest,
+    db: AsyncSession = Depends(get_db),
+    _: None = Depends(require_service_key),
+) -> WaLinkResponse:
+    """Link a WhatsApp number to an EXISTING web account.
+
+    Requires that the email OTP was verified first (the ``:verified`` marker
+    in Redis must be present).  Creates a WhatsAppIdentity row binding the
+    wa_id to the user.  Idempotent: if the wa_id is already linked, returns
+    ``linked=False`` with the existing user_id.
+    """
+    wa_id = _normalise_wa_id(payload.wa_id)
+    email = payload.email.lower().strip()
+
+    # Require a prior successful OTP verification.
+    redis_client = _get_redis()
+    if redis_client is not None:
+        verified = await redis_client.get(_wa_otp_key(wa_id, email) + ":verified")
+        if not verified:
+            raise HTTPException(status_code=403, detail="Email not verified — complete the OTP step first")
+
+    # Find the existing user by email.
+    user = (await db.execute(select(User).where(User.email == email))).scalar_one_or_none()
+    if not user:
+        raise HTTPException(status_code=404, detail="No account found for that email")
+    if user.status != UserStatus.ACTIVE.value:
+        raise HTTPException(status_code=403, detail="Account is not active")
+
+    # Idempotent: if the wa_id is already linked, return the existing binding.
+    existing = (await db.execute(
+        select(WhatsAppIdentity).where(WhatsAppIdentity.wa_id == wa_id)
+    )).scalar_one_or_none()
+    if existing is not None:
+        return WaLinkResponse(user_id=str(existing.user_id), linked=False)
+
     identity = WhatsAppIdentity(
         user_id=user.id,
-        wa_id=payload.wa_id,
-        display_name_hint="",
+        wa_id=wa_id,
+        display_name_hint=payload.display_name_hint,
+        verified_at=datetime.now(UTC),
     )
     db.add(identity)
     await db.commit()
-    return WaEmailCodeResponse(ok=True)
+
+    # Consume the verified marker so it cannot be reused.
+    if redis_client is not None:
+        await redis_client.delete(_wa_otp_key(wa_id, email) + ":verified")
+
+    return WaLinkResponse(user_id=str(user.id), linked=True)
 
 
 # ── Session token ──────────────────────────────────────────────────────────

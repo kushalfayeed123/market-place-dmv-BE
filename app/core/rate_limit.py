@@ -60,12 +60,20 @@ async def sliding_window_allow(
     pipeline.expire(key, window_seconds)
 
     try:
-        results = pipeline.execute()
+        results = await pipeline.execute()
     except (redis.exceptions.ConnectionError, redis.exceptions.TimeoutError):
         # Redis is unreachable (network down, DNS failure, timeout, etc.)
         # Fail open: allow the request rather than blocking all traffic
         logger.warning("Redis connection failed, rate limiting disabled")
         return True
+    except TypeError:
+        # Some Redis implementations (e.g. fakeredis in sync mode) return a
+        # coroutine from execute(); fall back to running it synchronously.
+        import inspect
+
+        results = pipeline.execute()
+        if inspect.isawaitable(results):
+            results = await results
 
     current_count = results[2]  # zcard result
 
