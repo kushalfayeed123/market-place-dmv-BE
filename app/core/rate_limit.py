@@ -3,6 +3,7 @@
 Rate limiting implementation using Redis sliding window counters.
 """
 
+import inspect
 import logging
 import time
 import uuid
@@ -28,56 +29,70 @@ async def init_redis(redis_url: str):
     )
 
 async def sliding_window_allow(
-    key: str, 
-    limit: int, 
+    key: str,
+    limit: int,
     window_seconds: int
 ) -> bool:
-    """
-    Check if a request is allowed under sliding window rate limiting.
-    
-    Args:
-        key: Unique identifier for the rate limit bucket
-        limit: Maximum number of requests allowed in the window
-        window_seconds: Time window in seconds
-        
-    Returns:
-        True if request is allowed, False otherwise
+    """Check if a request is allowed under sliding window rate limiting.
+
+    This function is **fail-open**: any Redis error, unexpected result shape,
+    or parsing failure causes the request to be allowed rather than 500'ing
+    the ASGI application.  Rate limiting must never crash the app.
     """
     if not redis_client:
         # If Redis is not available, allow the request (fail open for safety)
         logger.warning("Redis not available for rate limiting")
         return True
-    
-    now = time.time()
-    pipeline = redis_client.pipeline()
-    # Remove old entries outside the window
-    pipeline.zremrangebyscore(key, 0, now - window_seconds)
-    # Add current request
-    pipeline.zadd(key, {str(uuid.uuid4()): now})
-    # Get current count
-    pipeline.zcard(key)
-    # Set expiration
-    pipeline.expire(key, window_seconds)
 
     try:
-        results = await pipeline.execute()
-    except (redis.exceptions.ConnectionError, redis.exceptions.TimeoutError):
-        # Redis is unreachable (network down, DNS failure, timeout, etc.)
-        # Fail open: allow the request rather than blocking all traffic
-        logger.warning("Redis connection failed, rate limiting disabled")
-        return True
-    except TypeError:
-        # Some Redis implementations (e.g. fakeredis in sync mode) return a
-        # coroutine from execute(); fall back to running it synchronously.
-        import inspect
+        now = time.time()
+        pipeline = redis_client.pipeline()
+        # Remove old entries outside the window
+        pipeline.zremrangebyscore(key, 0, now - window_seconds)
+        # Add current request
+        pipeline.zadd(key, {str(uuid.uuid4()): now})
+        # Get current count
+        pipeline.zcard(key)
+        # Set expiration
+        pipeline.expire(key, window_seconds)
 
         results = pipeline.execute()
+        # Some Redis drivers return a coroutine from execute(); coerce it.
         if inspect.isawaitable(results):
             results = await results
+    except Exception as exc:
+        # Redis unreachable, protocol error, etc. - fail open so the ASGI app
+        # never 500s from rate-limit logic.
+        logger.warning(
+            "Redis rate-limit pipeline failed; allowing request: %s", exc,
+            exc_info=True,
+        )
+        return True
 
-    current_count = results[2]  # zcard result
+    # Defensive: some Redis drivers / pipeline modes return a short list
+    # (production bug: IndexError at results[2]).  Guard against that.
+    current_count = None
+    if isinstance(results, (list, tuple)) and len(results) >= 3:
+        current_count = results[2]
+    if current_count is None:
+        # Fallback: ask Redis directly for the count (avoids reliance on
+        # pipeline result shape).
+        try:
+            raw = await redis_client.zcard(key)
+            if isinstance(raw, (int, float)):
+                current_count = int(raw)
+        except Exception:
+            pass
+
+    # If we still don't have a count, fail open.
+    if not isinstance(current_count, int):
+        logger.warning(
+            "Rate limiter could not determine request count; allowing request",
+        )
+        return True
 
     return current_count <= limit
+
 
 async def rate_limit_middleware(request: Request, call_next):
     """
@@ -154,12 +169,21 @@ async def rate_limit_middleware(request: Request, call_next):
     
     # Check all limits
     for limit_rule in limits:
-        allowed = await sliding_window_allow(
-            limit_rule["key"],
-            limit_rule["limit"],
-            limit_rule["window"]
-        )
-        
+        try:
+            allowed = await sliding_window_allow(
+                limit_rule["key"],
+                limit_rule["limit"],
+                limit_rule["window"]
+            )
+        except Exception as exc:
+            # sliding_window_allow is fail-open already; this is belt-and-braces
+            # so the middleware can never 500 from rate-limit logic.
+            logger.warning(
+                "Rate limit check failed for %s; allowing request: %s",
+                limit_rule["key"], exc, exc_info=True,
+            )
+            allowed = True
+
         if not allowed:
             # Calculate retry-after header value
             retry_after = limit_rule["window"]
