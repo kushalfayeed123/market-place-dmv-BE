@@ -34,10 +34,14 @@ from app.modules.internal.schemas import (
     WaEmailCodeResponse,
     WaEmailCodeSendRequest,
     WaEmailCodeVerifyRequest,
+    WaForgetRequest,
+    WaForgetResponse,
     WaIdentityLookupRequest,
     WaIdentityLookupResponse,
     WaLinkRequest,
     WaLinkResponse,
+    WaOptOutRequest,
+    WaOptOutResponse,
     WaRegisterRequest,
     WaRegisterResponse,
     WaSessionTokenRequest,
@@ -446,6 +450,71 @@ async def wa_session_token(
         user_id=str(user.id),
         role=user.role.value,
     )
+
+# ── Opt-out / forget-me ────────────────────────────────────────────────────
+@router.post("/whatsapp/opt-out", response_model=WaOptOutResponse)
+async def wa_opt_out(
+    payload: WaOptOutRequest,
+    db: AsyncSession = Depends(get_db),
+    _: None = Depends(require_service_key),
+) -> WaOptOutResponse:
+    """Mark a WhatsApp number as opted out — no further notifications will be
+    sent to that number.  The WhatsAppIdentity row is kept, but opted_out_at
+    is set so the adapter blocks messages (except START)."""
+    wa_id = _normalise_wa_id(payload.wa_id)
+    identity = (await db.execute(select(WhatsAppIdentity).where(WhatsAppIdentity.wa_id == wa_id))).scalar_one_or_none()
+    if identity is None:
+        # Nothing to opt out of; return ok for idempotency.
+        return WaOptOutResponse(ok=True, opted_out=True)
+    identity.opted_out_at = datetime.now(UTC)
+    await db.commit()
+    return WaOptOutResponse(ok=True, opted_out=True)
+
+
+@router.post("/whatsapp/opt-in", response_model=WaOptOutResponse)
+async def wa_opt_in(
+    payload: WaOptOutRequest,
+    db: AsyncSession = Depends(get_db),
+    _: None = Depends(require_service_key),
+) -> WaOptOutResponse:
+    """Clear the opted-out flag so the adapter resumes normal message delivery."""
+    wa_id = _normalise_wa_id(payload.wa_id)
+    identity = (await db.execute(select(WhatsAppIdentity).where(WhatsAppIdentity.wa_id == wa_id))).scalar_one_or_none()
+    if identity is None:
+        return WaOptOutResponse(ok=True, opted_out=False)
+    identity.opted_out_at = None
+    await db.commit()
+    return WaOptOutResponse(ok=True, opted_out=False)
+
+
+@router.post("/whatsapp/forget", response_model=WaForgetResponse)
+async def wa_forget(
+    payload: WaForgetRequest,
+    db: AsyncSession = Depends(get_db),
+    _: None = Depends(require_service_key),
+) -> WaForgetResponse:
+    """Erase the WhatsApp link for a number: delete the WhatsAppIdentity row
+    and remove any pending OTP codes from Redis.  The user account on the web
+    is untouched.  After this command the adapter will treat the wa_id as
+    anonymous (no linked account)."""
+    wa_id = _normalise_wa_id(payload.wa_id)
+    redis_client = _get_redis()
+    # Delete the WhatsAppIdentity row if it exists.
+    identity = (await db.execute(select(WhatsAppIdentity).where(WhatsAppIdentity.wa_id == wa_id))).scalar_one_or_none()
+    if identity is not None:
+        await db.delete(identity)
+        await db.commit()
+    # Delete any pending OTP codes from Redis.
+    if redis_client is not None:
+        from hashlib import sha256 as _sha
+        wa_hash = _sha(wa_id.encode()).hexdigest()
+        otp_key = f"wa:email:otp:{wa_hash}:*"
+        async for key in redis_client.scan_iter(match=otp_key):
+            await redis_client.delete(key)
+    # Also delete any gate tokens for this wa_id's sessions; we don't know the
+    # session id here, but the agent-side wipe will handle that.  Still, clean up
+    # the OTP keys and mark the operation as successful.
+    return WaForgetResponse(ok=True, forgotten=True)
 
 
 # ── Communication logs (batch ingest) ──────────────────────────────────────

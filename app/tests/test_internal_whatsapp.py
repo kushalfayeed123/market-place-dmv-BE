@@ -289,6 +289,89 @@ async def test_link_requires_verified_otp(client: AsyncClient, db, fake_redis):
     assert resp.status_code == 403
 
 
+# ── Opt-out / forget-me ────────────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_opt_out_then_opt_in(client: AsyncClient, db):
+    """Register a wa_id, opt out, verify lookup reports opted_out=True, then
+    opt back in and confirm the flag is cleared."""
+    await client.post(
+        "/api/v1/internal/whatsapp/register",
+        json={"wa_id": "2348000000020", "email": "oo@example.com", "first_name": "O", "role": "buyer"},
+        headers=HEADERS,
+    )
+    # Opt out
+    r = await client.post(
+        "/api/v1/internal/whatsapp/opt-out",
+        json={"wa_id": "2348000000020"}, headers=HEADERS,
+    )
+    assert r.status_code == 200 and r.json()["ok"] is True and r.json()["opted_out"] is True
+    lk = await client.post(
+        "/api/v1/internal/whatsapp/identity/lookup",
+        json={"wa_id": "2348000000020"}, headers=HEADERS,
+    )
+    assert lk.json()["opted_out"] is True
+    # Opt back in
+    r2 = await client.post(
+        "/api/v1/internal/whatsapp/opt-in",
+        json={"wa_id": "2348000000020"}, headers=HEADERS,
+    )
+    assert r2.json()["opted_out"] is False
+    lk2 = await client.post(
+        "/api/v1/internal/whatsapp/identity/lookup",
+        json={"wa_id": "2348000000020"}, headers=HEADERS,
+    )
+    assert lk2.json()["opted_out"] is False
+
+
+@pytest.mark.asyncio
+async def test_forget_deletes_identity_and_otp(client: AsyncClient, db, fake_redis):
+    """POST /whatsapp/forget must delete the WhatsAppIdentity row and any
+    pending OTP codes in Redis."""
+    from hashlib import sha256 as _sha
+    from app.models.user import Gender, UserRole, UserStatus
+
+    u = User(
+        email="forget@example.com", password_hash="h",
+        role=UserRole.BUYER, status=UserStatus.ACTIVE.value, gender=Gender.UNSET,
+    )
+    db.add(u)
+    await db.commit()
+    wa = "2348000000021"
+    await client.post(
+        "/api/v1/internal/whatsapp/register",
+        json={"wa_id": wa, "email": "forget@example.com", "first_name": "F", "role": "buyer"},
+        headers=HEADERS,
+    )
+    # Plant an OTP key in Redis
+    await client.post(
+        "/api/v1/internal/whatsapp/email-code/send",
+        json={"wa_id": wa, "email": "forget@example.com"}, headers=HEADERS,
+    )
+    wa_hash = _sha(wa.encode()).hexdigest()
+    email_hash = _sha(b"forget@example.com").hexdigest()
+    otp_key = f"wa:email:otp:{wa_hash}:{email_hash}"
+    assert await fake_redis.get(otp_key) is not None
+
+    # Forget
+    r = await client.post(
+        "/api/v1/internal/whatsapp/forget",
+        json={"wa_id": wa}, headers=HEADERS,
+    )
+    assert r.status_code == 200 and r.json()["forgotten"] is True
+    # Identity row gone
+    row = (await db.execute(select(WhatsAppIdentity).where(WhatsAppIdentity.wa_id == wa))).scalar_one_or_none()
+    assert row is None
+    # OTP key gone
+    assert await fake_redis.get(otp_key) is None
+    # Lookup now reports not found
+    lk = await client.post(
+        "/api/v1/internal/whatsapp/identity/lookup",
+        json={"wa_id": wa}, headers=HEADERS,
+    )
+    assert lk.json()["found"] is False
+
+
 # ── Session token ──────────────────────────────────────────────────────────
 
 @pytest.mark.asyncio

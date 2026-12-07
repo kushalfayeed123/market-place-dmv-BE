@@ -75,6 +75,31 @@ class WaSessionTokenResponse(BaseModel):
     role: str
 
 
+# ── Opt-out / forget-me ────────────────────────────────────────────────────
+
+class WaOptOutRequest(BaseModel):
+    wa_id: str
+
+
+class WaOptOutResponse(BaseModel):
+    ok: bool
+    opted_out: Optional[bool] = None
+    detail: Optional[str] = None
+
+
+class WaForgetRequest(BaseModel):
+    """Erase the WhatsApp link for a number: deletes the WhatsAppIdentity row
+    and any pending OTP codes.  The user account itself is untouched (it can
+    be deleted separately on the web)."""
+    wa_id: str
+
+
+class WaForgetResponse(BaseModel):
+    ok: bool
+    forgotten: bool = False
+    detail: Optional[str] = None
+
+
 # ── Communication logs ─────────────────────────────────────────────────────
 
 class CommunicationLogCreate(BaseModel):
