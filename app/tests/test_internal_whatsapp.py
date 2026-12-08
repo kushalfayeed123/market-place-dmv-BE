@@ -324,6 +324,136 @@ async def test_opt_out_then_opt_in(client: AsyncClient, db):
     assert lk2.json()["opted_out"] is False
 
 
+class SyncFakeRedis:
+    """Synchronous Redis double: every command returns a plain value (like the
+    sync redis-py driver that caused the production TypeError on await)."""
+
+    def __init__(self):
+        self.store = {}
+
+    def set(self, key, value, ex=None):
+        self.store[key] = value
+        return True  # sync driver returns bool, NOT a coroutine
+
+    def get(self, key):
+        return self.store.get(key)
+
+    def delete(self, *keys):
+        n = 0
+        for k in keys:
+            if k in self.store:
+                del self.store[k]
+                n += 1
+        return n
+
+    def incr(self, key):
+        self.store[key] = str(int(self.store.get(key, "0")) + 1)
+        return int(self.store[key])
+
+    def expire(self, key, seconds):
+        return True
+
+    def scan_iter(self, match=None):
+        import fnmatch
+
+        for k in list(self.store.keys()):
+            if match is None or fnmatch.fnmatch(k, match):
+                yield k  # sync iterator, NOT async
+
+
+@pytest.mark.asyncio
+async def test_otp_flow_works_with_sync_redis_driver(client: AsyncClient, db, monkeypatch):
+    """Regression for the production 500: `await redis_client.set(...)` raised
+    `TypeError: object bool can't be used in 'await' expression` when the
+    shared client was a synchronous driver.  All OTP endpoints must work
+    with either driver."""
+    import app.core.rate_limit as rl
+    from app.models.user import Gender, UserRole, UserStatus
+
+    sync_redis = SyncFakeRedis()
+    monkeypatch.setattr(rl, "redis_client", sync_redis)
+
+    u = User(
+        email="sync@example.com", password_hash="h",
+        role=UserRole.BUYER, status=UserStatus.ACTIVE.value, gender=Gender.UNSET,
+    )
+    db.add(u)
+    await db.commit()
+    wa = "2348000000030"
+
+    # send must not raise TypeError
+    r = await client.post(
+        "/api/v1/internal/whatsapp/email-code/send",
+        json={"wa_id": wa, "email": "sync@example.com"}, headers=HEADERS,
+    )
+    assert r.status_code == 200 and r.json()["ok"] is True
+
+    from hashlib import sha256 as _sha
+    key = f"wa:email:otp:{_sha(wa.encode()).hexdigest()}:{_sha(b'sync@example.com').hexdigest()}"
+    code = sync_redis.store[key]
+
+    # wrong code
+    r = await client.post(
+        "/api/v1/internal/whatsapp/email-code/verify",
+        json={"wa_id": wa, "email": "sync@example.com", "code": "999999" if code != "999999" else "000000"},
+        headers=HEADERS,
+    )
+    assert r.json()["ok"] is False
+
+    # correct code links
+    r = await client.post(
+        "/api/v1/internal/whatsapp/email-code/verify",
+        json={"wa_id": wa, "email": "sync@example.com", "code": code},
+        headers=HEADERS,
+    )
+    assert r.status_code == 200 and r.json()["ok"] is True
+    row = (await db.execute(select(WhatsAppIdentity).where(WhatsAppIdentity.wa_id == wa))).scalar_one_or_none()
+    assert row is not None
+
+    # forget must not raise on scan_iter/delete either
+    r = await client.post(
+        "/api/v1/internal/whatsapp/forget",
+        json={"wa_id": wa}, headers=HEADERS,
+    )
+    assert r.status_code == 200 and r.json()["forgotten"] is True
+    row = (await db.execute(select(WhatsAppIdentity).where(WhatsAppIdentity.wa_id == wa))).scalar_one_or_none()
+    assert row is None
+
+
+class _ExplodingScanClient(SyncFakeRedis):
+    """Sync client whose scan_iter raises — forget-me must not 500."""
+
+    def scan_iter(self, match=None):
+        raise RuntimeError("redis scan blew up")
+        yield  # pragma: no cover
+
+
+@pytest.mark.asyncio
+async def test_forget_survives_broken_scan(client: AsyncClient, db, monkeypatch):
+    """If the Redis scan-delete fails, /whatsapp/forget must still delete the
+    identity row and return 200 (best-effort OTP cleanup)."""
+    import app.core.rate_limit as rl
+    from app.models.user import Gender, UserRole, UserStatus
+
+    monkeypatch.setattr(rl, "redis_client", _ExplodingScanClient())
+    u = User(
+        email="scanbreak@example.com", password_hash="h",
+        role=UserRole.BUYER, status=UserStatus.ACTIVE.value, gender=Gender.UNSET,
+    )
+    db.add(u)
+    await db.commit()
+    wa = "2348000000031"
+    await client.post(
+        "/api/v1/internal/whatsapp/register",
+        json={"wa_id": wa, "email": "scanbreak@example.com", "first_name": "S", "role": "buyer"},
+        headers=HEADERS,
+    )
+    r = await client.post("/api/v1/internal/whatsapp/forget", json={"wa_id": wa}, headers=HEADERS)
+    assert r.status_code == 200 and r.json()["forgotten"] is True
+    row = (await db.execute(select(WhatsAppIdentity).where(WhatsAppIdentity.wa_id == wa))).scalar_one_or_none()
+    assert row is None
+
+
 @pytest.mark.asyncio
 async def test_forget_deletes_identity_and_otp(client: AsyncClient, db, fake_redis):
     """POST /whatsapp/forget must delete the WhatsAppIdentity row and any

@@ -79,11 +79,60 @@ def _wa_otp_attempts_key(wa_id: str, email: str) -> str:
     return _wa_otp_key(wa_id, email) + ":attempts"
 
 
-def _get_redis() -> redis.Redis | None:
-    """Return the shared Redis client (initialised at startup by main.py)."""
+def _get_redis():
+    """Return the shared Redis client (initialised at startup by main.py).
+
+    The client may be async (redis.asyncio, production) or sync (test doubles);
+    callers must go through _ra_* helpers below so both work.
+    """
     from app.core.rate_limit import redis_client
 
     return redis_client
+
+
+async def _ra_call(client, method, *args, **kwargs):
+    """Call a Redis command and await it if it returned a coroutine.
+
+    Fixes the production 500: ``await redis_client.set(...)`` raised
+    ``TypeError: object bool can't be used in 'await' expression`` when the
+    shared client was a synchronous driver (sync ``set`` returns a bool).
+    """
+    import inspect as _inspect
+
+    result = getattr(client, method)(*args, **kwargs)
+    if _inspect.isawaitable(result):
+        result = await result
+    return result
+
+
+async def _ra_scan_delete(client, pattern: str) -> int:
+    """Delete all keys matching ``pattern``; works with sync and async clients.
+    Returns the number of keys deleted.
+
+    Best-effort: any Redis error is logged and swallowed so a forget-me call
+    never 500s — the DB-side deletion is the authoritative part.
+    """
+    import inspect as _inspect
+    import logging as _logging
+
+    _log = _logging.getLogger("internal.whatsapp")
+    try:
+        it = client.scan_iter(match=pattern)
+        if _inspect.isawaitable(it):
+            it = await it
+        deleted = 0
+        if hasattr(it, "__aiter__"):
+            async for key in it:
+                await _ra_call(client, "delete", key)
+                deleted += 1
+        else:
+            for key in it:
+                await _ra_call(client, "delete", key)
+                deleted += 1
+        return deleted
+    except Exception as exc:
+        _log.warning("scan-delete for pattern %r failed (best-effort): %s", pattern, exc)
+        return 0
 
 
 # ── WhatsApp identity lookup ───────────────────────────────────────────────
@@ -221,8 +270,8 @@ async def wa_email_code_send(
     redis_client = _get_redis()
     if redis_client is not None:
         key = _wa_otp_key(wa_id, email)
-        await redis_client.set(key, code, ex=WA_EMAIL_CODE_TTL_SECONDS)
-        await redis_client.set(_wa_otp_attempts_key(wa_id, email), "0", ex=WA_EMAIL_CODE_TTL_SECONDS)
+        await _ra_call(redis_client, "set", key, code, ex=WA_EMAIL_CODE_TTL_SECONDS)
+        await _ra_call(redis_client, "set", _wa_otp_attempts_key(wa_id, email), "0", ex=WA_EMAIL_CODE_TTL_SECONDS)
     else:
         # Redis unavailable — store the code hash in a communication log row
         # as a best-effort fallback (never store the raw code in logs).
@@ -281,21 +330,21 @@ async def wa_email_code_verify(
     redis_client = _get_redis()
     if redis_client is not None:
         key = _wa_otp_key(wa_id, email)
-        stored = await redis_client.get(key)
+        stored = await _ra_call(redis_client, "get", key)
         if stored is None:
             return WaEmailCodeResponse(ok=False, detail="Code expired or not found")
         # Rate-limit attempts
         attempts_key = _wa_otp_attempts_key(wa_id, email)
-        attempts = int(await redis_client.get(attempts_key) or 0)
+        attempts = int(await _ra_call(redis_client, "get", attempts_key) or 0)
         if attempts >= WA_EMAIL_CODE_MAX_ATTEMPTS:
-            await redis_client.delete(key, attempts_key)
+            await _ra_call(redis_client, "delete", key, attempts_key)
             return WaEmailCodeResponse(ok=False, detail="Too many attempts — request a new code")
         if not secrets.compare_digest(str(stored), code):
-            await redis_client.incr(attempts_key)
-            await redis_client.expire(attempts_key, WA_EMAIL_CODE_TTL_SECONDS)
+            await _ra_call(redis_client, "incr", attempts_key)
+            await _ra_call(redis_client, "expire", attempts_key, WA_EMAIL_CODE_TTL_SECONDS)
             return WaEmailCodeResponse(ok=False, detail="Code does not match")
         # Success — consume the code, mark verified, and link the wa_id.
-        await redis_client.delete(key, attempts_key)
+        await _ra_call(redis_client, "delete", key, attempts_key)
         # Link the wa_id to the user by creating a WhatsAppIdentity row.
         user = (await db.execute(select(User).where(User.email == email))).scalar_one_or_none()
         if not user:
@@ -316,9 +365,9 @@ async def wa_email_code_verify(
             db.add(identity)
             await db.commit()
         # Consume the code and the attempt counter.
-        await redis_client.delete(key, attempts_key)
+        await _ra_call(redis_client, "delete", key, attempts_key)
         # Optionally set a verified marker for any future /link check.
-        await redis_client.set(_wa_otp_key(wa_id, email) + ":verified", "1", ex=WA_SESSION_TOKEN_TTL_SECONDS)
+        await _ra_call(redis_client, "set", _wa_otp_key(wa_id, email) + ":verified", "1", ex=WA_SESSION_TOKEN_TTL_SECONDS)
         return WaEmailCodeResponse(ok=True)
 
     # Fallback when Redis is unavailable: hash-compare against the latest log row.
@@ -377,7 +426,7 @@ async def wa_link(
     # Require a prior successful OTP verification.
     redis_client = _get_redis()
     if redis_client is not None:
-        verified = await redis_client.get(_wa_otp_key(wa_id, email) + ":verified")
+        verified = await _ra_call(redis_client, "get", _wa_otp_key(wa_id, email) + ":verified")
         if not verified:
             raise HTTPException(status_code=403, detail="Email not verified — complete the OTP step first")
 
@@ -406,7 +455,7 @@ async def wa_link(
 
     # Consume the verified marker so it cannot be reused.
     if redis_client is not None:
-        await redis_client.delete(_wa_otp_key(wa_id, email) + ":verified")
+        await _ra_call(redis_client, "delete", _wa_otp_key(wa_id, email) + ":verified")
 
     return WaLinkResponse(user_id=str(user.id), linked=True)
 
@@ -506,11 +555,9 @@ async def wa_forget(
         await db.commit()
     # Delete any pending OTP codes from Redis.
     if redis_client is not None:
-        from hashlib import sha256 as _sha
-        wa_hash = _sha(wa_id.encode()).hexdigest()
-        otp_key = f"wa:email:otp:{wa_hash}:*"
-        async for key in redis_client.scan_iter(match=otp_key):
-            await redis_client.delete(key)
+        wa_hash = sha256(wa_id.encode()).hexdigest()
+        otp_pattern = f"wa:email:otp:{wa_hash}:*"
+        await _ra_scan_delete(redis_client, otp_pattern)
     # Also delete any gate tokens for this wa_id's sessions; we don't know the
     # session id here, but the agent-side wipe will handle that.  Still, clean up
     # the OTP keys and mark the operation as successful.
