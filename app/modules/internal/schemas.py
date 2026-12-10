@@ -73,6 +73,10 @@ class WaSessionTokenResponse(BaseModel):
     expires_in: int  # seconds (~15 minutes)
     user_id: str
     role: str
+    # Merchant id for this user (Merchant row with owner_user_id == user_id), if
+    # any.  The gateway caches this on the session so merchant-scoped tools
+    # always get the correct merchant id instead of a guessed/user id.
+    merchant_id: Optional[str] = None
 
 
 # ── Opt-out / forget-me ────────────────────────────────────────────────────

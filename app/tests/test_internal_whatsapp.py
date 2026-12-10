@@ -524,6 +524,66 @@ async def test_session_token_for_verified_identity(client: AsyncClient, db):
 
 
 @pytest.mark.asyncio
+async def test_session_token_includes_merchant_id_for_merchant_owner(client: AsyncClient, db):
+    """The session-token response must carry the merchant id (Merchant row with
+    owner_user_id == user id) so the gateway can cache it on the session."""
+    from app.models.merchant import Merchant
+    from app.models.user import Gender, UserRole, UserStatus
+
+    from app.models.commission_plan import CommissionPlan
+
+    u = User(
+        email="merchant-tok@example.com", password_hash="h",
+        role=UserRole.MERCHANT_OWNER, status=UserStatus.ACTIVE.value, gender=Gender.UNSET,
+    )
+    db.add(u)
+    await db.flush()
+    plan = CommissionPlan(name="tok-plan", percentage_bps=1000)
+    db.add(plan)
+    await db.flush()
+    m = Merchant(
+        owner_user_id=u.id, business_name="Tok Shop",
+        slug="tok-shop", commission_plan_id=plan.id,
+    )
+    db.add(m)
+    await db.commit()
+
+    # Create the WhatsApp identity directly, bound to the merchant-owner user u
+    # (register would 409 because the email already belongs to u).
+    from app.models.whatsapp_identity import WhatsAppIdentity as WI
+    from datetime import datetime, UTC
+
+    wa = "2348000000040"
+    db.add(WI(user_id=u.id, wa_id=wa, verified_at=datetime.now(UTC)))
+    await db.commit()
+
+    resp = await client.post(
+        "/api/v1/internal/whatsapp/session-token",
+        json={"wa_id": wa}, headers=HEADERS,
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["merchant_id"] == str(m.id), f"expected merchant id {m.id}, got {body.get('merchant_id')}"
+    assert body["merchant_id"] != body["user_id"], "merchant id must not equal user id"
+
+
+@pytest.mark.asyncio
+async def test_session_token_merchant_id_none_for_plain_buyer(client: AsyncClient, db):
+    """A buyer with no merchant row gets merchant_id=None."""
+    await client.post(
+        "/api/v1/internal/whatsapp/register",
+        json={"wa_id": "2348000000041", "email": "buyer-tok@example.com", "first_name": "B", "role": "buyer"},
+        headers=HEADERS,
+    )
+    resp = await client.post(
+        "/api/v1/internal/whatsapp/session-token",
+        json={"wa_id": "2348000000041"}, headers=HEADERS,
+    )
+    assert resp.status_code == 200
+    assert resp.json()["merchant_id"] is None
+
+
+@pytest.mark.asyncio
 async def test_session_token_unknown_404(client: AsyncClient):
     resp = await client.post(
         "/api/v1/internal/whatsapp/session-token",

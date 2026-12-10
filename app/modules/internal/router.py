@@ -486,6 +486,14 @@ async def wa_session_token(
     if not user or user.status != UserStatus.ACTIVE.value:
         raise HTTPException(status_code=403, detail="User inactive or deleted")
 
+    # Resolve the merchant owned by this user (Merchant.owner_user_id == user
+    # id) so the gateway can cache the correct merchant id on the session.
+    merchant_id = None
+    m_result = await db.execute(select(Merchant.id).where(Merchant.owner_user_id == user.id))
+    mid = m_result.scalar_one_or_none()
+    if mid is not None:
+        merchant_id = str(mid)
+
     # D3: issue a real short-lived JWT (15 min) carrying sub + role, signed
     # with the same secret as web tokens so all existing auth deps accept it.
     token = create_access_token(
@@ -498,6 +506,7 @@ async def wa_session_token(
         expires_in=WA_SESSION_TOKEN_TTL_SECONDS,
         user_id=str(user.id),
         role=user.role.value,
+        merchant_id=merchant_id,
     )
 
 # ── Opt-out / forget-me ────────────────────────────────────────────────────
