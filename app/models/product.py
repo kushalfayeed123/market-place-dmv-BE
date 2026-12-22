@@ -5,9 +5,8 @@ Product model representing items sold in the marketplace.
 
 from enum import Enum as PyEnum
 
-from app.db.base import BaseModel
-from app.db.types import BIGINT, CHAR, UUID
 from sqlalchemy import (
+    JSON,
     CheckConstraint,
     Column,
     ForeignKey,
@@ -18,7 +17,9 @@ from sqlalchemy import (
     UniqueConstraint,
     text,
 )
-from sqlalchemy.sql import func
+
+from app.db.base import BaseModel
+from app.db.types import BIGINT, CHAR, UUID
 
 
 class FulfillmentKind(str, PyEnum):
@@ -73,11 +74,11 @@ class Product(BaseModel):
     status = Column(String(50), nullable=False, default=ProductStatus.DRAFT.value)
     base_price_amount = Column(BIGINT, nullable=False)  # Minor units (kobo)
     base_price_currency = Column(CHAR(3), nullable=False, default="NGN")
-    attributes = Column(Text, nullable=False, server_default=text("('{}')"))  # JSONB equivalent
+    attributes = Column(JSON, nullable=False, server_default=text("('{}')"))  # JSONB equivalent
     # JSON-encoded array of product image URLs, e.g. '["https://cdn/x.jpg"]'.
     # Stored as Text (the project's "JSONB-equivalent" convention, mirroring
     # `attributes`); list encode/decode is handled in the service layer.
-    urls = Column(Text, nullable=False, server_default=text("('[]')"))  # product image URLs
+    urls = Column(JSON, nullable=False, server_default=text("('[]')"))  # product image URLs
 
     # Indexes and constraints
     __table_args__ = (

@@ -7,9 +7,17 @@ store. A product link carries one row per embedded product; visitors see a listi
 of just those products. The normal cart/checkout flow is unchanged.
 """
 
-import uuid
 
-from sqlalchemy import Column, DateTime, ForeignKey, Index, String, Table, Text, UniqueConstraint
+from sqlalchemy import (
+    JSON,
+    Column,
+    DateTime,
+    ForeignKey,
+    Index,
+    String,
+    Table,
+    UniqueConstraint,
+)
 from sqlalchemy.sql import func
 
 from app.db.base import BaseModel
@@ -49,7 +57,7 @@ class ShareLink(BaseModel):
     # Optional human-friendly label, e.g. "Summer picks".
     title = Column(String(255), nullable=True)
     # JSON-encoded list of product ids for product-set links; empty for a store link.
-    product_ids = Column(Text, nullable=False, server_default="[]")
+    product_ids = Column(JSON, nullable=False)
     is_active = Column(String(8), nullable=False, server_default="active")
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 

@@ -7,24 +7,21 @@ Handles database operations for catalog using SQLAlchemy.
 
 import json
 
-from sqlalchemy import delete, insert, select
-from sqlalchemy.ext.asyncio import AsyncSession
-
 from app.core.security import to_uuid
 from app.models.category import Category
 from app.models.digital_asset import DigitalAsset
+from app.models.enums import InventoryPolicy
+from app.models.inventory import Inventory
 from app.models.product import (
     ALLOWED_PRODUCT_TYPES,
     Product,
     ProductStatus,
     product_product_types,
 )
-from app.models.store import Store
-from app.models.inventory import Inventory
 from app.models.product_attribute_schema import ProductAttributeSchema
 from app.models.product_like import ProductLike
 from app.models.product_variant import ProductVariant
-from app.models.enums import InventoryPolicy
+from app.models.store import Store
 from app.modules.catalog.service.base import CatalogService
 from app.schemas.catalog import (
     CategoryCreate,
@@ -37,6 +34,8 @@ from app.schemas.catalog import (
     ProductVariantResponse,
     ProductVariantUpdate,
 )
+from sqlalchemy import delete, insert, select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 
 class CatalogServiceImpl(CatalogService):
@@ -194,8 +193,8 @@ class CatalogServiceImpl(CatalogService):
             status=product_data.status or ProductStatus.DRAFT,
             base_price_amount=product_data.base_price_amount,
             base_price_currency=product_data.base_price_currency,
-            attributes=json.dumps(product_data.attributes or {}),
-            urls=json.dumps(product_data.urls or []),
+            attributes=product_data.attributes or {},
+            urls=product_data.urls or [],
         )
 
         self._db.add(new_product)
@@ -249,7 +248,7 @@ class CatalogServiceImpl(CatalogService):
         variant = ProductVariant(
             product_id=product.id,
             sku=sku,
-            attributes="{}",
+            attributes={},
             inventory_policy=policy,
         )
         self._db.add(variant)
@@ -535,7 +534,7 @@ class CatalogServiceImpl(CatalogService):
         new_variant = ProductVariant(
             product_id=product_uuid,
             sku=variant_data.sku,
-            attributes=json.dumps(variant_data.attributes or {}),
+            attributes=variant_data.attributes or {},
             price_override_amount=variant_data.price_override_amount,
             price_override_currency=variant_data.price_override_currency,
             inventory_policy=variant_data.inventory_policy or "tracked",

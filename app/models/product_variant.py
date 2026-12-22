@@ -3,11 +3,10 @@
 Product variant model representing different versions of a product (e.g., size, color).
 """
 
-from sqlalchemy import Column, String, Text, DateTime, ForeignKey, Index, text
-from app.db.types import UUID, BIGINT, CHAR
-from sqlalchemy.sql import func
+from sqlalchemy import JSON, Column, ForeignKey, Index, String, text
 
 from app.db.base import BaseModel
+from app.db.types import BIGINT, CHAR, UUID
 from app.models.enums import InventoryPolicy
 
 
@@ -17,7 +16,7 @@ class ProductVariant(BaseModel):
     product_id = Column(UUID(as_uuid=True), ForeignKey("products.id", ondelete="CASCADE"), nullable=False, index=True)
     # VARCHAR(255): unique + indexed column, MySQL cannot index TEXT without a prefix length
     sku = Column(String(255), nullable=False, unique=True)
-    attributes = Column(Text, nullable=False, server_default=text("('{}')"))  # JSONB equivalent
+    attributes = Column(JSON, nullable=False, server_default=text("('{}')"))  # JSONB column
     price_override_amount = Column(BIGINT, nullable=True)
     price_override_currency = Column(CHAR(3), nullable=True)
     inventory_policy = Column(String(50), nullable=False, default=InventoryPolicy.TRACKED.value)
