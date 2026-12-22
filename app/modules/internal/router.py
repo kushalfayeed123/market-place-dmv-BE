@@ -164,7 +164,9 @@ async def wa_identity_lookup(
         m_result = await db.execute(
             select(Merchant.id).where(Merchant.owner_user_id == user.id)
         )
-        mid = m_result.scalar_one_or_none()
+        # first(), not scalar_one_or_none(): a user may own several merchants
+        # and scalar_one_or_none would raise MultipleResultsFound -> 500.
+        mid = m_result.scalars().first()
         if mid is not None:
             merchant_id = str(mid)
 
@@ -203,6 +205,13 @@ async def wa_register(
         user = user_result.scalar_one_or_none()
         if not user:
             raise HTTPException(status_code=404, detail="User not found for existing identity")
+        # Allow an existing buyer to upgrade to merchant_owner when the
+        # WhatsApp onboarding explicitly asked for a merchant account. The
+        # gateway replays this same payload after confirmation, so the upgrade
+        # only happens on an explicit merchant choice.
+        if payload.role == "merchant_owner" and user.role == UserRole.BUYER:
+            user.role = UserRole.MERCHANT_OWNER
+            await db.commit()
         return WaRegisterResponse(user_id=str(user.id), created=False)
 
     # D2: if the email already belongs to a web account, do NOT link silently
@@ -213,6 +222,12 @@ async def wa_register(
             status_code=409,
             detail="This email is already associated with an account. Sign in on the web to link your WhatsApp number.",
         )
+
+    if payload.dry_run:
+        # Probe mode (gateway onboarding): report that registration would
+        # succeed WITHOUT creating the account, so a user who later says
+        # 'no' or 'change email ...' never leaves a stale account behind.
+        return WaRegisterResponse(user_id="", created=True)
 
     role = UserRole.MERCHANT_OWNER if payload.role == "merchant_owner" else UserRole.BUYER
     from app.models.user import Gender
@@ -490,7 +505,10 @@ async def wa_session_token(
     # id) so the gateway can cache the correct merchant id on the session.
     merchant_id = None
     m_result = await db.execute(select(Merchant.id).where(Merchant.owner_user_id == user.id))
-    mid = m_result.scalar_one_or_none()
+    # first(), not scalar_one_or_none(): a user may own several merchants and
+    # scalar_one_or_none would raise MultipleResultsFound -> 500, which the
+    # gateway would read as "cannot mint a token" and lock the user out.
+    mid = m_result.scalars().first()
     if mid is not None:
         merchant_id = str(mid)
 

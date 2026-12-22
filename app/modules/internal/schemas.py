@@ -27,6 +27,7 @@ class WaRegisterRequest(BaseModel):
     last_name: str = ""
     role: str = "buyer"  # buyer | merchant_owner
     display_name_hint: Optional[str] = None
+    dry_run: bool = False  # probe mode: check conflicts without creating
 
 
 class WaRegisterResponse(BaseModel):
