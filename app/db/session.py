@@ -9,6 +9,13 @@ from sqlalchemy.pool import NullPool
 
 from app.core.config import settings
 
+# Disable asyncpg prepared statement caching to avoid InvalidCachedStatementError
+# after DDL/enum changes and to remain compatible with PgBouncer transaction pooling.
+asyncpg_connect_args = {
+    "statement_cache_size": 0,
+    "prepared_statement_cache_size": 0,
+}
+
 # Create async engine with connection pooling
 if settings.is_development or settings.is_staging:
     # Use connection pooling for non-test environments
@@ -20,6 +27,7 @@ if settings.is_development or settings.is_staging:
         pool_timeout=settings.DB_POOL_TIMEOUT,
         pool_recycle=settings.DB_POOL_RECYCLE,
         pool_pre_ping=True,
+        connect_args=asyncpg_connect_args,
     )
 else:
     # Use NullPool for tests to avoid connection issues
@@ -27,6 +35,7 @@ else:
         settings.async_database_url,
         echo=settings.DB_ECHO,
         poolclass=NullPool,
+        connect_args=asyncpg_connect_args,
     )
 
 # Create async session factory
